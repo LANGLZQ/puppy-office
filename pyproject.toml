@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "puppy-office"
+version = "1.3.0"
+description = "小狗办公：PDF工具箱、文档、表格、演示（无广告无会员）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+full = ["pypdf>=4.0", "Pillow>=10.0", "PyMuPDF>=1.24", "python-docx>=1.1", "openpyxl>=3.1", "python-pptx>=0.6"]
+
+[project.scripts]
+puppy-office = "puppy_office:main"
+
+[tool.black]
+line-length = 100
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
