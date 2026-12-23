@@ -173,6 +173,18 @@ def run_gui():
                               ask=lambda: simpledialog.askstring("真涂黑", "要涂黑的关键词（逗号分隔，从内容流真删除）"))),
         ("OCR 体检", lambda: _ocr_status()),
         ("扫描 PDF OCR", pdf_one("OCR", lambda s, e, o: (lambda r: f"OCR 第{r['ocr_pages']}页：{r['out']}（请核对）")(core.pdf_ocr(s, out=o)))),
+        ("裁剪 PDF 四边", pdf_one("裁剪", lambda s, e, o: core.pdf_crop(s, out=o, margins_mm=float(e)),
+                              ask=lambda: simpledialog.askstring(
+                                  "裁剪 PDF", "四边各裁多少 mm？（只改显示框、原文件不动）",
+                                  initialvalue="10"))),
+        ("去空白页", pdf_one("去空白页",
+                          lambda s, e, o: (lambda r: f"保留第{r['kept']}页、删第{r['removed']}页：{r['out']}"
+                                           )(core.pdf_remove_blank_pages(s, out=o, threshold_chars=int(e))),
+                          ask=lambda: simpledialog.askstring(
+                              "去空白页",
+                              "字数不超过多少算空白页？\n注意：扫描件没有文字层会被误判为空白"
+                              "（整页图片页除外），原文件不动、另存新文件。",
+                              initialvalue="5"))),
     ]
 
     def _merge():
@@ -385,16 +397,17 @@ def run_gui():
     text_widgets.append(editor)
 
     def doc_open():
-        src = pick("打开文档", [("文档", "*.txt *.md *.docx"), ("全部", "*.*")])
+        src = pick("打开文档", [("文档", "*.txt *.md *.docx *.odt"), ("全部", "*.*")])
         if not src:
             return
         try:
             text = (core.docx_to_text(src, markdown=True) if src.lower().endswith(".docx")
+                    else core.odt_to_text(src, markdown=True) if src.lower().endswith(".odt")
                     else core.read_text_file(src))
         except Exception as e:
             messagebox.showerror("打不开", str(e)); return
         editor.delete("1.0", "end"); editor.insert("1.0", text)
-        doc_path["p"] = src if not src.lower().endswith(".docx") else None
+        doc_path["p"] = src if not src.lower().endswith((".docx", ".odt")) else None
         status.set(f"已打开 {Path(src).name}，{core.text_stats(text)['chars']} 字")
 
     def doc_save():
@@ -415,6 +428,8 @@ def run_gui():
             fn = lambda: Path(out).write_text(core.md_to_html(text, Path(out).stem), encoding="utf-8") or out
         elif ext == ".docx":
             fn = lambda: core.text_to_docx(text, out)
+        elif ext == ".odt":
+            fn = lambda: core.md_to_odt(text, out, title=Path(out).stem)
         else:
             fn = lambda: core.text_to_pdf(text, out)
         run_async("导出", fn)
@@ -462,6 +477,7 @@ def run_gui():
                            ("文档体检", doc_lint_gui),
                            ("导出 HTML", lambda: doc_export(".html")),
                            ("导出 Word", lambda: doc_export(".docx")),
+                           ("导出 ODT", lambda: doc_export(".odt")),
                            ("导出 PDF", lambda: doc_export(".pdf")),
                            ("查找替换", doc_find_replace),
                            ("字数统计", lambda: messagebox.showinfo(
@@ -477,6 +493,75 @@ def run_gui():
                            ("引用", "\n> 引用\n"), ("目录", "\n[TOC]\n")]:
         ttk.Button(fmt_bar, text=label,
                    command=lambda sn=snippet: doc_insert(sn)).pack(side="left", padx=2)
+    # 审阅/比较/页面设置（v1.4，学 LibreOffice/WPS 审阅窗格与页面设置分组）
+    review_bar = ttk.Frame(doc_tab); review_bar.pack(fill="x", pady=2)
+    ttk.Label(review_bar, text="审阅：").pack(side="left")
+
+    def _show_text(title, text):
+        win = tk.Toplevel(root); win.title(title); win.geometry("720x520")
+        box = tk.Text(win, font=("", 11), wrap="word")
+        box.pack(fill="both", expand=True); box.insert("1.0", text)
+        text_widgets.append(box); apply_theme()
+
+    def doc_compare():
+        old = pick("选择旧版文档", [("文档", "*.docx *.odt *.txt *.md *.pdf")])
+        if not old:
+            return
+        new = pick("选择新版文档", [("文档", "*.docx *.odt *.txt *.md *.pdf")])
+        if not new:
+            return
+        run_async("文档比较", lambda: core.format_compare(
+            core.compare_documents(old, new)),
+            done=lambda t: _show_text("文档比较（段落级增/删/改）", t))
+
+    def doc_review():
+        src = pick("选择要看修订/批注的文件",
+                   [("文档", "*.docx *.odt *.ods *.xlsx *.pptx *.pdf")])
+        if not src:
+            return
+        run_async("提取修订/批注", lambda: core.format_review(
+            core.document_review(src)),
+            done=lambda t: _show_text("修订/批注清单", t))
+
+    def doc_page_setup():
+        paper = simpledialog.askstring(
+            "页面设置", "纸张 A3/A4/A5/B5/Letter/Legal", initialvalue="A4")
+        if not paper:
+            return
+        orient = simpledialog.askstring(
+            "页面设置", "方向 portrait 纵向 / landscape 横向", initialvalue="portrait")
+        if not orient:
+            return
+        margin = simpledialog.askfloat("页面设置", "四边边距（mm）", initialvalue=20)
+        if margin is None:
+            return
+        try:
+            data = core.print_preview_data(
+                text=editor.get("1.0", "end-1c"), paper=paper.strip(),
+                orientation=orient.strip(), margins_mm=margin)
+        except Exception as e:
+            messagebox.showerror("页面设置不对", str(e)); return
+        messagebox.showinfo(
+            "打印预览数据（估算）",
+            f"{data['paper']} {data['orientation']} "
+            f"{data['width_mm']}x{data['height_mm']}mm，边距 {data['margins_mm']}\n"
+            f"正文区 {data['content_width_mm']}x{data['content_height_mm']}mm，"
+            f"约 {data['chars_per_line_est']} 字/行、{data['lines_per_page']} 行/页\n"
+            f"全文约 {data['lines_est']} 行、估算 {data['pages_est']} 页\n"
+            + ("\n".join(data["warnings"]) + "\n" if data["warnings"] else "")
+            + data["note"])
+
+    def doc_macro_scan():
+        src = pick("选择文件检测宏（只检测不执行）", [("全部", "*.*")])
+        if not src:
+            return
+        r = core.macro_scan(src)
+        messagebox.showinfo("宏检测", f"{r['note']}\n{r['policy']}")
+
+    for label, handler in [("文档比较", doc_compare), ("修订/批注清单", doc_review),
+                           ("页面设置/打印预览", doc_page_setup),
+                           ("宏检测（不执行）", doc_macro_scan)]:
+        ttk.Button(review_bar, text=label, command=handler).pack(side="left", padx=3)
     root.bind("<Control-s>", lambda _e: doc_save())
 
     # ---------- 表格
@@ -506,7 +591,7 @@ def run_gui():
                              for s in stats if s["numbers"]))
 
     def sheet_open():
-        src = pick("打开表格", [("表格", "*.csv *.xlsx")])
+        src = pick("打开表格", [("表格", "*.csv *.xlsx *.ods")])
         if not src:
             return
         try:
@@ -630,7 +715,7 @@ def run_gui():
         if out:
             run_async("美化导出", lambda: core.rows_to_xlsx_styled(_sheet_current_rows(), out))
 
-    ttk.Button(sheet_bar, text="打开 csv/xlsx", command=sheet_open).pack(side="left", padx=3)
+    ttk.Button(sheet_bar, text="打开 csv/xlsx/ods", command=sheet_open).pack(side="left", padx=3)
     ttk.Button(sheet_bar, text="保存为 CSV", command=sheet_save).pack(side="left", padx=3)
     ttk.Button(sheet_bar, text="保存为 xlsx", command=sheet_save_xlsx).pack(side="left", padx=3)
     ttk.Button(sheet_bar, text="导出图表 PNG", command=sheet_chart).pack(side="left", padx=3)
@@ -640,6 +725,12 @@ def run_gui():
     ttk.Button(sheet_bar, text="去重", command=sheet_dedupe).pack(side="left", padx=3)
     ttk.Button(sheet_bar, text="数据体检", command=sheet_profile).pack(side="left", padx=3)
     ttk.Button(sheet_bar, text="美化 xlsx", command=sheet_styled).pack(side="left", padx=3)
+
+    def sheet_save_ods():
+        out = save_as("保存为 ods（=开头的格存为公式+缓存值）", ".ods")
+        if out:
+            run_async("保存ods", lambda: core.rows_to_ods(_sheet_current_rows(), out))
+    ttk.Button(sheet_bar, text="保存为 ods", command=sheet_save_ods).pack(side="left", padx=3)
     formula_bar = ttk.Frame(sheet_tab); formula_bar.pack(fill="x", pady=2)
     ttk.Label(formula_bar, text="公式：").pack(side="left")
     formula_var = tk.StringVar(value="=SUM(B2:B5)")
@@ -736,7 +827,7 @@ def run_gui():
     target_var = tk.StringVar(value=".pdf")
     ttk.Label(batch_bar, text="转成：").pack(side="left")
     ttk.Combobox(batch_bar, textvariable=target_var, width=10,
-                 values=[".pdf", ".txt", ".md", ".html", ".docx", ".csv", ".xlsx", ".pptx"]).pack(side="left", padx=4)
+                 values=[".pdf", ".txt", ".md", ".html", ".docx", ".odt", ".csv", ".xlsx", ".ods", ".pptx"]).pack(side="left", padx=4)
     batch_out = tk.Text(batch_tab, height=14, font=("", 11))
     batch_out.pack(fill="both", expand=True, pady=8)
     text_widgets.append(batch_out)
@@ -753,6 +844,24 @@ def run_gui():
                       "1.0", "\n".join(("✅ " + r["out"]) if r["ok"] else f"❌ {r['src']}：{r['error']}"
                                        for r in rs))))
     ttk.Button(batch_bar, text="选择文件并转换", style="Accent.TButton", command=do_batch).pack(side="left", padx=6)
+
+    def do_batch_dir():
+        src_dir = filedialog.askdirectory(title="选择要批量转换的文件夹")
+        if not src_dir:
+            return
+        out_dir = filedialog.askdirectory(title="输出到文件夹（不覆盖源文件）")
+        if not out_dir:
+            return
+        recursive = messagebox.askyesno("批量转换", "包含子文件夹吗？（保留子路径）")
+        report = str(Path(out_dir) / "批量转换报告.md")
+        run_async("批量转换", lambda: core.batch_convert(
+            [src_dir], target_var.get(), out_dir, recursive=recursive,
+            report_path=report),
+            done=lambda rs: (batch_out.delete("1.0", "end"), batch_out.insert(
+                "1.0", core.batch_convert_report(rs) + f"\n报告已存：{report}")))
+    ttk.Button(batch_bar, text="选择文件夹转换", command=do_batch_dir).pack(side="left", padx=6)
+    ttk.Label(batch_tab, text="失败单个隔离、汇总报告、不覆盖源文件；odt/ods 与 docx/xlsx 可互转",
+              ).pack(anchor="w", pady=4)
 
     apply_theme()
     root.mainloop()

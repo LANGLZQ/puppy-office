@@ -20,7 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = add("pdf-info", "看 PDF 页数/信息"); s.add_argument("file"); s.add_argument("--password")
     s = add("pdf-merge", "合并多个 PDF"); s.add_argument("files", nargs="+"); s.add_argument("-o", "--out", required=True)
     s = add("pdf-split", "每页拆成一个 PDF"); s.add_argument("file"); s.add_argument("-o", "--out-dir", required=True); s.add_argument("--password")
-    s = add("pdf-extract", "提取指定页"); s.add_argument("file"); s.add_argument("--pages", required=True, help="如 1,3,5-8"); s.add_argument("-o", "--out", required=True); s.add_argument("--password")
+    s = add("pdf-extract", "提取指定页"); s.add_argument("file"); s.add_argument("--pages", required=True, help="如 1,3,5-8 或 odd/even/2n-1"); s.add_argument("-o", "--out", required=True); s.add_argument("--password")
     s = add("pdf-rotate", "旋转页面"); s.add_argument("file"); s.add_argument("--degrees", type=int, default=90); s.add_argument("--pages", default=""); s.add_argument("-o", "--out"); s.add_argument("--password")
     s = add("pdf-compress", "压缩 PDF"); s.add_argument("file"); s.add_argument("-o", "--out"); s.add_argument("--password")
     s = add("pdf-watermark", "加水印"); s.add_argument("file"); s.add_argument("--text"); s.add_argument("--image"); s.add_argument("-o", "--out"); s.add_argument("--password")
@@ -32,6 +32,18 @@ def build_parser() -> argparse.ArgumentParser:
     s = add("pdf-delete", "删除指定页"); s.add_argument("file"); s.add_argument("--pages", required=True); s.add_argument("-o", "--out"); s.add_argument("--password")
     s = add("pdf-pagenum", "加页码"); s.add_argument("file"); s.add_argument("-o", "--out"); s.add_argument("--password")
     s = add("pdf-clean-meta", "清除元数据"); s.add_argument("file"); s.add_argument("-o", "--out"); s.add_argument("--password")
+    s = add("pdf-crop", "裁剪 PDF 四边（mm，改 cropbox 不动内容，另存新文件）"); s.add_argument("file")
+    s.add_argument("--margin", type=float, default=10, help="四边统一裁剪 mm（默认10）")
+    s.add_argument("--left", type=float, help="左边距 mm（覆盖 --margin）")
+    s.add_argument("--right", type=float, help="右边距 mm（覆盖 --margin）")
+    s.add_argument("--top", type=float, help="上边距 mm（覆盖 --margin）")
+    s.add_argument("--bottom", type=float, help="下边距 mm（覆盖 --margin）")
+    s.add_argument("--pages", default="", help="只裁这些页，如 1,3,5-8 或 odd/even，不给裁全部")
+    s.add_argument("-o", "--out"); s.add_argument("--password")
+    s = add("pdf-remove-blank", "去掉空白页（另存新文件；扫描件无文字层会被误判，见提示）"); s.add_argument("file")
+    s.add_argument("--threshold", type=int, default=5, help="非空白字数<=此值且无图片/批注算空白（默认5，保守请调小）")
+    s.add_argument("--removed-out", help="把被删的空白页另存到这个 PDF 供核对")
+    s.add_argument("-o", "--out"); s.add_argument("--password")
     s = add("images-pdf", "图片转 PDF"); s.add_argument("files", nargs="+"); s.add_argument("-o", "--out", required=True)
     s = add("pdf-annotate", "加批注：便签/高亮/下划线/删除线/波浪线/框/椭圆/直线/文本框")
     s.add_argument("file"); s.add_argument("--kind", required=True, help="note/highlight/underline/strikeout/squiggly/box/ellipse/line/freetext")
@@ -52,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--remove-white", action="store_true", help="白纸拍照去白底"); s.add_argument("--opacity", type=float, default=1.0)
     s.add_argument("-o", "--out"); s.add_argument("--password")
 
-    s = add("doc-text", "docx 转文字"); s.add_argument("file"); s.add_argument("--md", action="store_true")
+    s = add("doc-text", "docx/odt 转文字"); s.add_argument("file"); s.add_argument("--md", action="store_true")
     s = add("stats", "文档字数统计"); s.add_argument("file")
     s = add("table", "看 csv/xlsx 并统计（公式自动求值）"); s.add_argument("file")
     s.add_argument("--formulas", action="store_true", help="显示公式原文而不是结果")
@@ -101,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-o", "--out")
     s = add("mail-merge", "邮件合并：模板文件 + CSV 数据 -> 每行一份文档")
     s.add_argument("template"); s.add_argument("csv"); s.add_argument("-o", "--out-dir", required=True)
-    s.add_argument("--format", default="docx", choices=["docx", "html", "md", "txt"])
+    s.add_argument("--format", default="docx", choices=["docx", "html", "md", "txt", "odt"])
     s.add_argument("--name-field", default="", help="用哪列做文件名（默认第一列）")
     s = add("doc-lint", "文档体检：标题跳级/待填占位/重复行/超长段落"); s.add_argument("file")
     s = add("doc-toc", "提取文档标题目录"); s.add_argument("file")
@@ -127,8 +139,30 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--page", type=int, required=True); s.add_argument("--notes", required=True)
     s.add_argument("-o", "--out")
     s = add("outline", "pptx 大纲"); s.add_argument("file")
-    s = add("convert", "单文件转换"); s.add_argument("file"); s.add_argument("-o", "--out", required=True)
-    s = add("batch", "批量转换"); s.add_argument("files", nargs="+"); s.add_argument("--to", required=True, help="目标格式如 .pdf"); s.add_argument("-o", "--out-dir", required=True)
+    s = add("odf-info", "odt/ods 信息（标题/页设置/批注修订数）"); s.add_argument("file")
+    s = add("compare", "文档比较：段落级增/删/改（可跨格式 docx/odt/txt/md 等）")
+    s.add_argument("old"); s.add_argument("new")
+    s.add_argument("--format", default="md", choices=["md", "txt", "json"])
+    s.add_argument("--all", action="store_true", help="连未变段落一起列")
+    s.add_argument("-o", "--out")
+    s = add("review", "修订/批注清单汇总（docx/odt/ods/xlsx/pptx/pdf，只提取不改文件）")
+    s.add_argument("file"); s.add_argument("--format", default="md", choices=["md", "txt", "json"])
+    s.add_argument("-o", "--out")
+    s = add("page-setup", "页面设置/打印预览数据（纸张/边距/方向/估算页数）")
+    s.add_argument("file", nargs="?", help="不给则按参数估算空文档")
+    s.add_argument("--paper", default="A4", help="A3/A4/A5/B5/Letter/Legal")
+    s.add_argument("--orientation", default="portrait", help="portrait纵向/landscape横向")
+    s.add_argument("--margin", type=float, default=20, help="四边边距 mm")
+    s.add_argument("--font-size", type=float, default=11)
+    s.add_argument("--line-spacing", type=float, default=1.15)
+    s = add("macro-scan", "检测文件是否带宏（只检测不执行；宏政策说明）"); s.add_argument("file")
+    s = add("convert", "单文件转换（含 odt/ods）"); s.add_argument("file"); s.add_argument("-o", "--out", required=True)
+    s = add("batch", "批量转换（多文件或目录，失败隔离+汇总报告，不覆盖源文件）")
+    s.add_argument("files", nargs="+", help="文件或文件夹")
+    s.add_argument("--to", required=True, help="目标格式如 .pdf/.odt/.docx")
+    s.add_argument("-o", "--out-dir", required=True)
+    s.add_argument("--recursive", action="store_true", help="目录递归转换，保留子路径")
+    s.add_argument("--report", help="汇总报告文件（.md/.json/.txt）")
     add("recent", "最近文件")
     add("gui", "打开图形界面")
     add("version", "版本号")
@@ -177,6 +211,20 @@ def main(argv=None) -> int:
             print("已加页码：", core.pdf_add_page_numbers(args.file, args.out, args.password))
         elif cmd == "pdf-clean-meta":
             print("已清元数据：", core.pdf_clean_metadata(args.file, args.out, args.password))
+        elif cmd == "pdf-crop":
+            print("已裁剪：", core.pdf_crop(args.file, out=args.out, margins_mm=args.margin,
+                  left=args.left, right=args.right, top=args.top, bottom=args.bottom,
+                  pages_spec=args.pages, password=args.password))
+        elif cmd == "pdf-remove-blank":
+            print("提示：按文字层判定空白，扫描件没有文字层会被误判为空白"
+                  "（整页图片页除外）；建议用 --removed-out 核对被删页。")
+            r = core.pdf_remove_blank_pages(args.file, out=args.out,
+                                            threshold_chars=args.threshold,
+                                            removed_out=args.removed_out,
+                                            password=args.password)
+            print(f"已去空白：共 {r['total']} 页，保留第{r['kept']}页，"
+                  f"删除第{r['removed']}页：{r['out']}"
+                  + (f"；被删页另存供核对：{r['removed_out']}" if r["removed_out"] else ""))
         elif cmd == "pdf-annotate":
             print("已加批注：", core.pdf_annotate(args.file, args.kind, page=args.page, rect=args.rect,
                   text=args.text, color=args.color, author=args.author, out=args.out, password=args.password))
@@ -206,9 +254,14 @@ def main(argv=None) -> int:
         elif cmd == "images-pdf":
             print("已生成：", core.images_to_pdf(args.files, args.out))
         elif cmd == "doc-text":
-            print(core.docx_to_text(args.file, markdown=args.md))
+            if Path(args.file).suffix.lower() == ".odt":
+                print(core.odt_to_text(args.file, markdown=args.md))
+            else:
+                print(core.docx_to_text(args.file, markdown=args.md))
         elif cmd == "stats":
-            text = (core.docx_to_text(args.file) if Path(args.file).suffix.lower() == ".docx"
+            _ext = Path(args.file).suffix.lower()
+            text = (core.docx_to_text(args.file) if _ext == ".docx"
+                    else core.odt_to_text(args.file) if _ext == ".odt"
                     else core.read_text_file(args.file))
             print(json.dumps(core.text_stats(text), ensure_ascii=False, indent=1))
         elif cmd == "table":
@@ -232,6 +285,8 @@ def main(argv=None) -> int:
             report = core.table_formula_report(rows)
             if args.out and Path(args.out).suffix.lower() == ".xlsx":
                 print("已导出（公式+缓存值）：", core.rows_to_xlsx(rows, args.out))
+            elif args.out and Path(args.out).suffix.lower() == ".ods":
+                print("已导出（公式+缓存值）：", core.rows_to_ods(rows, args.out))
             elif args.out:
                 print("已导出（求值结果）：", core.write_csv_rows(core.evaluate_table(rows), args.out))
             else:
@@ -259,6 +314,8 @@ def main(argv=None) -> int:
                 result = core.filter_rows(rows, args.col, args.op, args.value)
             if args.out and Path(args.out).suffix.lower() == ".xlsx":
                 print("已导出：", core.rows_to_xlsx(result, args.out))
+            elif args.out and Path(args.out).suffix.lower() == ".ods":
+                print("已导出：", core.rows_to_ods(result, args.out))
             elif args.out:
                 print("已导出：", core.write_csv_rows(result, args.out))
             else:
@@ -341,6 +398,8 @@ def main(argv=None) -> int:
                 print(text, end="")
             elif Path(args.out).suffix.lower() == ".docx":
                 print("已生成：", core.md_to_docx(text, args.out))
+            elif Path(args.out).suffix.lower() == ".odt":
+                print("已生成：", core.md_to_odt(text, args.out, title=args.name))
             elif Path(args.out).suffix.lower() == ".html":
                 Path(args.out).write_text(core.md_to_html(text, title=args.name),
                                           encoding="utf-8")
@@ -358,8 +417,9 @@ def main(argv=None) -> int:
                                            if r["missing"] else ""))
                       if r["ok"] else f"❌ {r['error']}")
         elif cmd in ("doc-lint", "doc-toc"):
-            text = (core.docx_to_text(args.file, markdown=True)
-                    if Path(args.file).suffix.lower() == ".docx"
+            _ext = Path(args.file).suffix.lower()
+            text = (core.docx_to_text(args.file, markdown=True) if _ext == ".docx"
+                    else core.odt_to_text(args.file, markdown=True) if _ext == ".odt"
                     else core.read_text_file(args.file))
             if cmd == "doc-toc":
                 toc = core.doc_toc(text)
@@ -383,6 +443,8 @@ def main(argv=None) -> int:
                 print(f"清洗：{len(rows)} 行 -> {len(result)} 行", file=sys.stderr)
             if args.out and Path(args.out).suffix.lower() == ".xlsx":
                 print("已导出：", core.rows_to_xlsx(result, args.out))
+            elif args.out and Path(args.out).suffix.lower() == ".ods":
+                print("已导出：", core.rows_to_ods(result, args.out))
             elif args.out:
                 print("已导出：", core.write_csv_rows(result, args.out))
             else:
@@ -411,11 +473,47 @@ def main(argv=None) -> int:
             print(f"已给第 {r['page']} 页写备注：{r['out']}")
         elif cmd == "outline":
             print(core.outline_to_md(core.pptx_outline(args.file)))
+        elif cmd == "odf-info":
+            print(json.dumps(core.odf_info(args.file), ensure_ascii=False, indent=1))
+        elif cmd == "compare":
+            text = core.format_compare(
+                core.compare_documents(args.old, args.new, include_unchanged=args.all),
+                fmt=args.format)
+            if args.out:
+                Path(args.out).write_text(text, encoding="utf-8")
+                print("已导出比较报告：", args.out)
+            else:
+                print(text, end="")
+        elif cmd == "review":
+            text = core.format_review(core.document_review(args.file), fmt=args.format)
+            if args.out:
+                Path(args.out).write_text(text, encoding="utf-8")
+                print("已导出修订/批注清单：", args.out)
+            else:
+                print(text, end="")
+        elif cmd == "page-setup":
+            data = core.print_preview_data(
+                path=args.file, paper=args.paper, orientation=args.orientation,
+                margins_mm=args.margin, font_size_pt=args.font_size,
+                line_spacing=args.line_spacing)
+            print(json.dumps(data, ensure_ascii=False, indent=1))
+        elif cmd == "macro-scan":
+            r = core.macro_scan(args.file)
+            print(json.dumps(r, ensure_ascii=False, indent=1))
         elif cmd == "convert":
             print("已转换：", core.convert_file(args.file, args.out))
         elif cmd == "batch":
-            for r in core.batch_convert(args.files, args.to, args.out_dir):
-                print(("✅ " + r["out"]) if r["ok"] else (f"❌ {r['src']}：{r['error']}"))
+            results = core.batch_convert(args.files, args.to, args.out_dir,
+                                         recursive=args.recursive,
+                                         report_path=args.report)
+            for r in results:
+                print(("✅ " + r["out"]) if r["ok"]
+                      else (f"{'⏭' if r.get('status') == 'skipped' else '❌'} "
+                            f"{r['src']}：{r['error']}"))
+            ok = sum(1 for r in results if r["ok"])
+            print(f"汇总：共 {len(results)} 个，成功 {ok}、"
+                  f"失败/跳过 {len(results) - ok}"
+                  + (f"；报告：{args.report}" if args.report else ""))
         elif cmd == "recent":
             items = core.recent_list()
             print("\n".join(items) if items else "（暂无最近文件）")

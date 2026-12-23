@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import csv
+import difflib
+import math
 import html
 import io
 import json
@@ -21,7 +23,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.3.0"
+VERSION = "1.5.0"
 
 
 class OfficeError(Exception):
@@ -67,13 +69,34 @@ def _unique(p: Path) -> Path:
 
 # ---------------------------------------------------------------- 页码解析
 def parse_pages(spec: str, total: int) -> list[int]:
-    """'1,3,5-8' -> [0,2,4,5,6,7]（0 起）。空/'all' 表示全部。"""
+    """'1,3,5-8' -> [0,2,4,5,6,7]（0 起）。空/'all' 表示全部。
+
+    v1.5 学 Stirling-PDF 页码表达式：odd/even/奇数页/偶数页、2n-1（奇数页）、
+    2n（偶数页），也可与普通页码混写如 'odd,2'、'1,even'。"""
     spec = (spec or "").strip().lower()
     if spec in ("", "all", "全部"):
         return list(range(total))
     pages: list[int] = []
     for part in re.split(r"[,，\s]+", spec):
         if not part:
+            continue
+        if part in ("odd", "奇数页", "奇数"):
+            pages.extend(range(1, total + 1, 2))
+            continue
+        if part in ("even", "偶数页", "偶数"):
+            pages.extend(range(2, total + 1, 2))
+            continue
+        m = re.fullmatch(r"(\d*)n([+-]\d+)?", part)
+        if m:  # 页码表达式：n / 2n / 2n-1 / 2n+1 / 3n（n 从 1 起）
+            coef = int(m.group(1)) if m.group(1) else 1
+            offset = int(m.group(2)) if m.group(2) else 0
+            if coef < 1:
+                raise OfficeError(f"页码表达式不对：{part}（例：2n-1 奇数页、2n 偶数页）")
+            n = 1
+            while coef * n + offset <= total:
+                if coef * n + offset >= 1:
+                    pages.append(coef * n + offset)
+                n += 1
             continue
         m = re.fullmatch(r"(\d+)-(\d+)", part)
         if m:
@@ -84,7 +107,7 @@ def parse_pages(spec: str, total: int) -> list[int]:
         elif part.isdigit():
             pages.append(int(part))
         else:
-            raise OfficeError(f"页码格式不对：{part}（例：1,3,5-8）")
+            raise OfficeError(f"页码格式不对：{part}（例：1,3,5-8、odd 奇数页、even 偶数页、2n-1）")
     bad = [p for p in pages if p < 1 or p > total]
     if bad:
         raise OfficeError(f"页码超出范围：{bad}，这个 PDF 共 {total} 页")
@@ -379,13 +402,74 @@ _NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
 
 
-def _zip_xml(zf: zipfile.ZipFile, name: str):
+def _validate_zip_entries(zf: zipfile.ZipFile) -> None:
+    """zip-slip / zip 炸弹防护：只校验条目名与解压规模，绝不 extractall。
+
+    Office/ODF 都是 zip+xml；条目名出现 ../、绝对路径、盘符或反斜杠穿越，
+    或条目数/解压总量异常时直接拒绝，避免后续任何解压/落盘被带偏。
+    """
+    infos = zf.infolist()
+    if len(infos) > 10000:
+        raise OfficeError("文件内条目过多（疑似异常压缩包），已拒绝打开")
+    total = 0
+    for info in infos:
+        name = info.filename or ""
+        parts = re.split(r"[/\\]", name)
+        if name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", name) or ".." in parts:
+            raise OfficeError(f"文件内含不安全路径条目，已拒绝打开：{name}")
+        total += max(0, info.file_size)
+        if info.file_size > 128 * 1024 * 1024:
+            raise OfficeError(f"文件内条目过大，已拒绝打开：{name}")
+    if total > 512 * 1024 * 1024:
+        raise OfficeError("文件解压后过大（疑似 zip 炸弹），已拒绝打开")
+
+
+def _safe_xml_fromstring(data: bytes, name: str = "XML"):
+    """安全解析不可信 XML：拒绝 DOCTYPE/ENTITY（XXE 与实体扩张/十亿笑声）。
+
+    标准库 ElementTree 本身不解析外部实体，但内部实体扩张仍可耗内存；
+    Office/ODF 的正常部件不需要 DTD，故一律拒绝并人话报错。
+    """
+    if len(data) > 64 * 1024 * 1024:
+        raise OfficeError(f"文件部件过大，已拒绝解析：{name}")
+    head = data[:4096].lower()
+    if b"<!doctype" in head or b"<!entity" in data.lower():
+        raise OfficeError(f"文件含 DTD/实体声明（XXE 风险），已拒绝解析：{name}")
     try:
-        return ET.fromstring(zf.read(name))
-    except KeyError:
-        raise OfficeError(f"文件结构不完整，缺少 {name}（可能不是有效的 Office 文件）") from None
+        return ET.fromstring(data)
     except ET.ParseError:
         raise OfficeError(f"文件损坏：{name} 解析失败") from None
+
+
+def _zip_xml(zf: zipfile.ZipFile, name: str):
+    _validate_zip_entries(zf)
+    try:
+        data = zf.read(name)
+    except KeyError:
+        raise OfficeError(f"文件结构不完整，缺少 {name}（可能不是有效的 Office 文件）") from None
+    return _safe_xml_fromstring(data, name)
+
+
+def _open_office_zip(path, label: str) -> zipfile.ZipFile:
+    try:
+        zf = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        raise OfficeError(f"不是有效的 {label} 文件：{Path(path).name}") from None
+    try:
+        _validate_zip_entries(zf)
+    except Exception:
+        zf.close()
+        raise
+    return zf
+
+
+def _safe_join(base, *parts) -> Path:
+    """把 parts 拼到 base 下并确认不穿越（防 ../ 与符号链接逃逸）。"""
+    base_resolved = Path(base).resolve()
+    target = base_resolved.joinpath(*parts).resolve()
+    if target != base_resolved and base_resolved not in target.parents:
+        raise OfficeError(f"输出路径不安全（会写到目标目录外）：{target}")
+    return target
 
 
 def docx_to_text(path, markdown=False) -> str:
@@ -1020,6 +1104,155 @@ def pdf_clean_metadata(path, out=None, password=None) -> Path:
         w.add_page(pg)
     w.add_metadata({})
     return _write_pdf(w, _out_path(Path(path), out, "-清元数据.pdf"))
+
+
+# ---- v1.5 学 Stirling-PDF：Crop PDF 裁剪 / Remove Blank pages 去空白页 ----
+_MM_PT = 72.0 / 25.4
+
+
+def _check_not_source(src: Path, out: Path, what="输出文件"):
+    try:
+        same = src.resolve() == out.resolve()
+    except OSError:
+        same = str(src) == str(out)
+    if same:
+        raise OfficeError(f"{what}不能和源文件是同一个（不覆盖源文件），请换个名字")
+
+
+def pdf_crop(path, out=None, margins_mm=10, left=None, right=None, top=None,
+             bottom=None, pages_spec="", password=None) -> Path:
+    """裁剪 PDF 页面四边（学 Stirling-PDF Crop）：按 mm 缩小 cropbox。
+
+    margins_mm 是四边统一边距，也可传 (左,右,上,下) 四元组或 dict；
+    left/right/top/bottom（mm）单独给时覆盖对应边。pages_spec 可选
+    '1,3,5-8'/'odd'/'even'（空=全部页）。只改 cropbox（显示裁剪，
+    内容流不动、可用原文件恢复），默认另存新文件、绝不覆盖源文件。
+    边距为负数、或裁到整页没了，都报错不生成文件。"""
+    pypdf = _need("pypdf", "pypdf")
+    if isinstance(margins_mm, dict):
+        base = [margins_mm.get(k, 0) for k in ("left", "right", "top", "bottom")]
+    elif isinstance(margins_mm, (list, tuple)):
+        if len(margins_mm) != 4:
+            raise OfficeError("margins_mm 四元组应是 (左,右,上,下) mm")
+        base = list(margins_mm)
+    else:
+        base = [margins_mm] * 4
+    margins = [left if left is not None else base[0],
+               right if right is not None else base[1],
+               top if top is not None else base[2],
+               bottom if bottom is not None else base[3]]
+    names = ("左", "右", "上", "下")
+    for name, v in zip(names, margins):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            raise OfficeError(f"裁剪{name}边距要是数字（mm）：{v!r}")
+        if v < 0:
+            raise OfficeError(f"裁剪{name}边距不能是负数：{v}mm")
+    src = Path(path)
+    dst = _out_path(src, out, "-裁剪.pdf")
+    _check_not_source(src, dst)
+    r = _reader(path, password)
+    idx = set(parse_pages(pages_spec, len(r.pages)))
+    if not idx:
+        raise OfficeError("没有选中任何页")
+    left_pt, right_pt, top_pt, bottom_pt = (float(v) * _MM_PT for v in margins)
+    w = pypdf.PdfWriter()
+    for i, pg in enumerate(r.pages):
+        added = w.add_page(pg)
+        if i not in idx:
+            continue
+        box = added.cropbox
+        x0, y0 = float(box.lower_left[0]), float(box.lower_left[1])
+        x1, y1 = float(box.upper_right[0]), float(box.upper_right[1])
+        nx0, ny0, nx1, ny1 = x0 + left_pt, y0 + bottom_pt, x1 - right_pt, y1 - top_pt
+        if nx1 - nx0 <= 1 or ny1 - ny0 <= 1:
+            raise OfficeError(
+                f"裁剪边距太大了：第{i + 1}页宽 {(x1 - x0) / _MM_PT:.0f}mm、"
+                f"高 {(y1 - y0) / _MM_PT:.0f}mm，左右共裁 {margins[0] + margins[1]}mm、"
+                f"上下共裁 {margins[2] + margins[3]}mm 会把整页裁没，请调小边距")
+        added.cropbox.lower_left = (nx0, ny0)
+        added.cropbox.upper_right = (nx1, ny1)
+    return _write_pdf(w, dst)
+
+
+def _page_has_image(pg) -> bool:
+    """页里有没有图片 XObject（有图就不是空白页，哪怕没文字）。"""
+    try:
+        resources = pg.get("/Resources")
+        if resources is None:
+            return False
+        xobjects = resources.get_object().get("/XObject")
+        if xobjects is None:
+            return False
+        for obj in xobjects.get_object().values():
+            try:
+                if obj.get_object().get("/Subtype") == "/Image":
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        return False
+    return False
+
+
+def pdf_remove_blank_pages(path, out=None, threshold_chars=5, removed_out=None,
+                           password=None) -> dict:
+    """去掉空白页（学 Stirling-PDF Remove Blank pages）。
+
+    判定：提取文字的非空白字符数 <= threshold_chars 且没有图片 XObject
+    且没有批注的页算空白；文字提取失败的页保守保留（不误删）。
+    removed_out 给了就把被删的页另存一个 PDF 供核对（学 Stirling 单独导出）。
+    全部页都空白时报错、绝不生成空 PDF；默认另存新文件不覆盖源文件。
+    ⚠ 风险明说：扫描件没有文字层会被判空白（除非整页是图片 XObject 被
+    识别到）；扫描 PDF 请先 OCR 加文字层，或用 removed_out 核对后再用。
+    返回 dict：kept/removed 是 1 起的页码列表。"""
+    pypdf = _need("pypdf", "pypdf")
+    if isinstance(threshold_chars, bool) or not isinstance(threshold_chars, (int, float)) \
+            or int(threshold_chars) != threshold_chars or threshold_chars < 0:
+        raise OfficeError(f"空白阈值要是非负整数（字数）：{threshold_chars!r}")
+    threshold_chars = int(threshold_chars)
+    src = Path(path)
+    dst = _out_path(src, out, "-去空白.pdf")
+    _check_not_source(src, dst)
+    removed_dst = Path(removed_out) if removed_out else None
+    if removed_dst is not None:
+        _check_not_source(src, removed_dst, "被删页导出文件")
+        if removed_dst.resolve() == dst.resolve():
+            raise OfficeError("被删页导出文件不能和输出文件是同一个，请换个名字")
+    r = _reader(path, password)
+    total = len(r.pages)
+    kept, removed = [], []
+    for i, pg in enumerate(r.pages):
+        try:
+            text = pg.extract_text() or ""
+            chars = len(re.sub(r"\s+", "", text))
+        except Exception:
+            chars = threshold_chars + 1  # 提取失败：保守保留，不误删
+        has_annots = False
+        try:
+            has_annots = bool(pg.get("/Annots"))
+        except Exception:
+            pass
+        if chars <= threshold_chars and not _page_has_image(pg) and not has_annots:
+            removed.append(i)
+        else:
+            kept.append(i)
+    if not kept:
+        raise OfficeError(
+            f"这 {total} 页全被判为空白（阈值 {threshold_chars} 字），不生成空 PDF；"
+            "扫描件没有文字层会被误判，请先 OCR 加文字层，或调低 --threshold 再试")
+    w = pypdf.PdfWriter()
+    for i in kept:
+        w.add_page(r.pages[i])
+    _write_pdf(w, dst)
+    removed_path = None
+    if removed_dst is not None and removed:
+        rw = pypdf.PdfWriter()
+        for i in removed:
+            rw.add_page(r.pages[i])
+        removed_path = str(_write_pdf(rw, removed_dst))
+    return {"out": str(dst), "total": total,
+            "kept": [i + 1 for i in kept], "removed": [i + 1 for i in removed],
+            "removed_out": removed_path, "threshold_chars": threshold_chars}
 
 
 # ---------------------------------------------------------------- v1.1 PDF 批注与签名图片
@@ -2568,6 +2801,147 @@ def _fn_sumproduct(sheet, args):
     return total
 
 
+# ---- v1.5 正则公式三件套（学 ONLYOFFICE 9.3 / Excel REGEX* 函数）----
+# REGEXTEST(text,pattern[,flags]) / REGEXEXTRACT(text,pattern[,group]) /
+# REGEXREPLACE(text,pattern,replacement[,occurrence])。自写标准库 re 实现。
+# 安全：pattern 长度上限、text 长度上限，非法正则/未知 flag 返回 #VALUE!
+# 不崩；flags 只支持 i（忽略大小写）/m（多行 ^$）/s（. 匹配换行），
+# 也可在 pattern 里用内联 (?i) 等。注意 Python re 语法与 Excel/JS 正则
+# 大体一致但细节有别（如 \d 含全角数字？Python 默认 Unicode，Excel 偏 ASCII）。
+_REGEX_PATTERN_MAX = 500
+_REGEX_TEXT_MAX = 100000
+
+
+def _regex_arg_text(v):
+    """公式参数转文本；错误值原样传播，多格区域 #VALUE!。返回 (text, error)。"""
+    if _is_error(v):
+        return None, v
+    if isinstance(v, _Range) and len(v.flat()) != 1:
+        return None, "#VALUE!"
+    return _to_text(v), None
+
+
+def _compile_regex(pattern, flags_text=""):
+    """编译正则；失败返回 None（调用方给 #VALUE!）。flags 只认 i/m/s。"""
+    if not pattern or len(pattern) > _REGEX_PATTERN_MAX:
+        return None
+    flags = 0
+    for ch in str(flags_text or ""):
+        low = ch.lower()
+        if low == "i":
+            flags |= re.IGNORECASE
+        elif low == "m":
+            flags |= re.MULTILINE
+        elif low == "s":
+            flags |= re.DOTALL
+        elif ch.isspace():
+            continue
+        else:
+            return None  # 未知 flag：报错值，不静默忽略
+    try:
+        return re.compile(pattern, flags)
+    except re.error:
+        return None
+
+
+def _regex_inputs(sheet, args, lo, hi):
+    """取 (text, compiled) 或错误值字符串。"""
+    if not _need_args(args, lo, hi):
+        return "#VALUE!"
+    text, err = _regex_arg_text(sheet.eval(args[0]))
+    if err:
+        return err
+    pattern, err = _regex_arg_text(sheet.eval(args[1]))
+    if err:
+        return err
+    if len(text) > _REGEX_TEXT_MAX:
+        return "#VALUE!"
+    return text, pattern
+
+
+def _fn_regex_test(sheet, args):
+    got = _regex_inputs(sheet, args, 2, 3)
+    if isinstance(got, str):
+        return got
+    text, pattern = got
+    flags_text = ""
+    if len(args) == 3:
+        flags_text, err = _regex_arg_text(sheet.eval(args[2]))
+        if err:
+            return err
+    rx = _compile_regex(pattern, flags_text)
+    if rx is None:
+        return "#VALUE!"
+    return rx.search(text) is not None
+
+
+def _fn_regex_extract(sheet, args):
+    got = _regex_inputs(sheet, args, 2, 3)
+    if isinstance(got, str):
+        return got
+    text, pattern = got
+    group = 0
+    if len(args) == 3:
+        num = _to_number(sheet.eval(args[2]))
+        if _is_error(num) or num != int(num) or num < 0:
+            return "#VALUE!"
+        group = int(num)
+    rx = _compile_regex(pattern)
+    if rx is None or group > rx.groups:
+        return "#VALUE!"
+    m = rx.search(text)
+    if m is None or m.group(group) is None:
+        return "#N/A"
+    return m.group(group)
+
+
+def _fn_regex_replace(sheet, args):
+    got = _regex_inputs(sheet, args, 3, 4)
+    if isinstance(got, str):
+        return got
+    text, pattern = got
+    replacement, err = _regex_arg_text(sheet.eval(args[2]))
+    if err:
+        return err
+    occurrence = 0
+    if len(args) == 4:
+        num = _to_number(sheet.eval(args[3]))
+        if _is_error(num) or num != int(num) or num < 0:
+            return "#VALUE!"
+        occurrence = int(num)
+    rx = _compile_regex(pattern)
+    if rx is None:
+        return "#VALUE!"
+
+    def expand(m):
+        # 替换串支持 Excel 式 $1/$&/$$，也兼容 Python 式 \1
+        out, i = [], 0
+        while i < len(replacement):
+            ch = replacement[i]
+            nxt = replacement[i + 1] if i + 1 < len(replacement) else ""
+            if ch == "$" and nxt == "$":
+                out.append("$"); i += 2
+            elif ch == "$" and nxt == "&":
+                out.append(m.group(0)); i += 2
+            elif ch in "$\\" and nxt.isdigit():
+                g = int(nxt)
+                out.append(m.group(g) if g <= rx.groups and m.group(g) else "")
+                i += 2
+            else:
+                out.append(ch); i += 1
+        return "".join(out)
+
+    if occurrence == 0:
+        return rx.sub(expand, text)
+    seen = {"n": 0}
+
+    def nth(m):
+        seen["n"] += 1
+        return expand(m) if seen["n"] == occurrence else m.group(0)
+
+    return rx.sub(nth, text)
+
+
 _FUNCTIONS = {
     "SUM": _fn_sum, "AVERAGE": _fn_average, "COUNT": _fn_count, "COUNTA": _fn_counta,
     "COUNTBLANK": _fn_countblank, "MAX": _fn_max, "MIN": _fn_min, "MEDIAN": _fn_median,
@@ -2603,6 +2977,8 @@ _FUNCTIONS = {
     "LARGE": lambda s, a: _fn_large_small(s, a, True),
     "SMALL": lambda s, a: _fn_large_small(s, a, False),
     "PRODUCT": _fn_product, "SUMPRODUCT": _fn_sumproduct,
+    "REGEXTEST": _fn_regex_test, "REGEXEXTRACT": _fn_regex_extract,
+    "REGEXREPLACE": _fn_regex_replace,
 }
 SUPPORTED_FUNCTIONS = sorted(list(_FUNCTIONS) + ["IF", "IFERROR", "IFNA", "TRUE", "FALSE",
                                                   "PI", "TODAY", "NOW"])
@@ -2663,9 +3039,11 @@ def read_table(path) -> list[list[str]]:
     ext = Path(path).suffix.lower()
     if ext == ".xlsx":
         return xlsx_to_rows(path, formulas=True)
+    if ext == ".ods":
+        return ods_to_rows(path, formulas=True)
     if ext in (".csv", ".tsv", ".txt"):
         return read_csv_rows(path)
-    raise OfficeError(f"表格只支持 csv/xlsx：{Path(path).name}")
+    raise OfficeError(f"表格只支持 csv/xlsx/ods：{Path(path).name}")
 
 
 def xlsx_computed_rows(path) -> list[list[str]]:
@@ -3683,8 +4061,8 @@ def mail_merge(template_text: str, rows: list[dict], out_dir, fmt="docx",
     -> 每行一份文档（docx/html/md/txt）。文件名取 name_field 字段或序号，
     重名自动加序号，单个失败不影响其他并逐条报告。"""
     fmt = fmt.lower().lstrip(".")
-    if fmt not in ("docx", "html", "md", "txt"):
-        raise OfficeError(f"邮件合并输出格式不认识：{fmt}（docx/html/md/txt）")
+    if fmt not in ("docx", "html", "md", "txt", "odt"):
+        raise OfficeError(f"邮件合并输出格式不认识：{fmt}（docx/html/md/txt/odt）")
     if not rows:
         raise OfficeError("邮件合并没有数据行")
     out_dir = Path(out_dir)
@@ -3699,6 +4077,8 @@ def mail_merge(template_text: str, rows: list[dict], out_dir, fmt="docx",
             missing = template_placeholders(text)
             if fmt == "docx":
                 md_to_docx(text, dst)
+            elif fmt == "odt":
+                md_to_odt(text, dst, title=safe)
             elif fmt == "html":
                 dst.write_text(md_to_html(text, title=safe), encoding="utf-8")
             else:
@@ -4530,3 +4910,1455 @@ def pptx_set_notes(path, page: int, notes: str, out=None) -> dict:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(out_path))
     return {"out": str(out_path), "page": page}
+
+
+# ---------------------------------------------------------------- v1.4 ODF / 比较 / 审阅 / 页面设置
+# 学 LibreOffice/Collabora（ODF 原生、修订批注、文档比较、页面设置/打印预览、
+# headless 批量转换）、ONLYOFFICE（比较/修订/批注面板）、WPS/Word（审阅窗格、
+# 页面设置分组）、Pandoc（结构转换、--track-changes 显式保留审阅层）、
+# odfpy（ODF 包结构与重复行列/公式缓存的坑）。全部标准库自写，不抄代码；
+# 宏不执行（见 macro_scan 与 README），只检测不运行不可信代码。
+
+_ODF_NS = {
+    "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
+    "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+    "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
+    "style": "urn:oasis:names:tc:opendocument:xmlns:style:1.0",
+    "fo": "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0",
+    "dc": "http://purl.org/dc/elements/1.1/",
+    "meta": "urn:oasis:names:tc:opendocument:xmlns:meta:1.0",
+    "xlink": "http://www.w3.org/1999/xlink",
+    "manifest": "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0",
+    "draw": "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0",
+    "svg": "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0",
+}
+_ODF_MIME = {".odt": "application/vnd.oasis.opendocument.text",
+             ".ods": "application/vnd.oasis.opendocument.spreadsheet"}
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag.rsplit(":", 1)[-1]
+
+
+def _attr(el, ns: str, name: str, default=""):
+    if el is None:
+        return default
+    return el.get(f"{{{_ODF_NS[ns]}}}{name}", el.get(name, default))
+
+
+def _odf_inline_text(el) -> str:
+    """ODF 段落内文字：span/a 递归，text:s/tab/line-break 还原，批注不混入正文。"""
+    parts: list[str] = []
+
+    def walk(node):
+        if node.text:
+            parts.append(node.text)
+        for child in node:
+            tag = _local(child.tag)
+            if tag == "annotation":
+                pass  # 批注是审阅层，单独由 document_review 提取
+            elif tag == "s":
+                try:
+                    parts.append(" " * max(1, int(_attr(child, "text", "c", "1") or 1)))
+                except ValueError:
+                    parts.append(" ")
+            elif tag == "tab":
+                parts.append("\t")
+            elif tag == "line-break":
+                parts.append("\n")
+            elif tag in ("tracked-changes", "changed-region"):
+                pass
+            else:
+                walk(child)
+            if child.tail:
+                parts.append(child.tail)
+
+    walk(el)
+    return "".join(parts)
+
+
+def _odf_block_lines(body, markdown: bool) -> list[str]:
+    lines: list[str] = []
+
+    def walk(node, list_depth=0):
+        for child in node:
+            tag = _local(child.tag)
+            if tag == "h":
+                text = _odf_inline_text(child).strip()
+                if not text:
+                    continue
+                try:
+                    level = min(6, max(1, int(_attr(child, "text", "outline-level", "1") or 1)))
+                except ValueError:
+                    level = 1
+                lines.append(("#" * level + " " + text) if markdown else text)
+            elif tag == "p":
+                text = _odf_inline_text(child).strip()
+                lines.append(text)
+            elif tag == "list":
+                for item in child:
+                    if _local(item.tag) != "list-item":
+                        continue
+                    for sub in item:
+                        stag = _local(sub.tag)
+                        if stag in ("p", "h"):
+                            text = _odf_inline_text(sub).strip()
+                            if text:
+                                lines.append(("  " * list_depth + "- " + text)
+                                             if markdown else text)
+                        elif stag == "list":
+                            walk_list(sub, list_depth + 1)
+                        else:
+                            walk(sub, list_depth)
+            elif tag == "table":
+                rows = []
+                for tr in child.iter():
+                    if _local(tr.tag) != "table-row":
+                        continue
+                    # 只取直接属于本表的行（嵌套表行由其父表处理时跳过重复）
+                    cells = []
+                    for tc in tr:
+                        if _local(tc.tag) in ("table-cell", "covered-table-cell"):
+                            cells.append(" ".join(
+                                _odf_inline_text(p).strip() for p in tc
+                                if _local(p.tag) in ("p", "h")).strip())
+                    if any(cells):
+                        rows.append(cells)
+                if markdown and rows:
+                    width = max(len(r) for r in rows)
+                    for ri, row in enumerate(rows):
+                        row = row + [""] * (width - len(row))
+                        lines.append("| " + " | ".join(c.replace("|", "\\|") for c in row) + " |")
+                        if ri == 0:
+                            lines.append("| " + " | ".join(["---"] * width) + " |")
+                else:
+                    lines.extend(" | ".join(r) for r in rows)
+            elif tag in ("section", "text", "body"):
+                walk(child, list_depth)
+            elif tag in ("tracked-changes", "forms", "scripts"):
+                continue
+            else:
+                # 未知容器（如 draw:frame 里的 text-box）尽量找段落，不丢字
+                if any(_local(d.tag) in ("p", "h") for d in child.iter()):
+                    walk(child, list_depth)
+
+    def walk_list(list_el, depth):
+        # 复用 walk 的 list 分支：包一层临时逻辑直接遍历
+        for item in list_el:
+            if _local(item.tag) != "list-item":
+                continue
+            for sub in item:
+                stag = _local(sub.tag)
+                if stag in ("p", "h"):
+                    text = _odf_inline_text(sub).strip()
+                    if text:
+                        lines.append(("  " * depth + "- " + text) if markdown else text)
+                elif stag == "list":
+                    walk_list(sub, depth + 1)
+
+    walk(body)
+    return lines
+
+
+def odt_to_text(path, markdown=False) -> str:
+    """标准库解析 odt（zip+xml）：标题/段落/列表/表格，批注不混入正文。"""
+    zf = _open_office_zip(path, "odt")
+    with zf:
+        root = _zip_xml(zf, "content.xml")
+    body = root.find(".//office:text", _ODF_NS)
+    if body is None:
+        raise OfficeError(f"不是有效的 odt（缺 office:text）：{Path(path).name}")
+    lines = _odf_block_lines(body, markdown)
+    return "\n".join(lines).strip() + "\n"
+
+
+def _odf_formula_to_excel(formula: str) -> str:
+    """OpenFormula -> 本机公式引擎语法：of:=SUM([.B2:.B5]) -> =SUM(B2:B5)。"""
+    s = (formula or "").strip()
+    s = re.sub(r"^(of|oooc|com\.sun\.star\.sheet\.addin\.[^:]+):", "", s)
+    if not s.startswith("="):
+        s = "=" + s
+
+    def ref(m):
+        inner = m.group(1).replace("$", "")
+        if inner.startswith("."):
+            # [.B2:.B5] -> B2:B5（区域后半段的点也要去掉）
+            return inner[1:].replace(":", ":").replace(":" + ".", ":")
+        if "." in inner:  # Sheet.A1 -> Sheet!A1（跨表本机引擎会明说不支持）
+            sheet, cell = inner.rsplit(".", 1)
+            return f"{sheet}!{cell}"
+        return inner
+
+    s = re.sub(r"\[([^\]]+)\]", ref, s)
+    # 参数分隔 ; -> ,（字符串内的 ; 不动）
+    out, in_str = [], False
+    for ch in s:
+        if ch == '"':
+            in_str = not in_str
+        out.append("," if ch == ";" and not in_str else ch)
+    return "".join(out)
+
+
+def _excel_formula_to_odf(formula: str) -> str:
+    """本机公式 -> OpenFormula：=SUM(B2:B5) -> of:=SUM([.B2:.B5])，参数用 ;。"""
+    s = formula.strip()
+    if s.startswith("="):
+        s = s[1:]
+    out, in_str, buf = [], False, []
+    for ch in s:
+        if ch == '"':
+            in_str = not in_str
+            buf.append(ch)
+        elif ch == "," and not in_str:
+            buf.append(";")
+        else:
+            buf.append(ch)
+    s = "".join(buf)
+    # 单元格/区域引用包 [. ]；避开函数名（字母后跟括号）与字符串
+    parts = re.split(r'("[^"]*")', s)
+    for i, part in enumerate(parts):
+        if part.startswith('"'):
+            continue
+        parts[i] = re.sub(
+            r"(?<![A-Za-z0-9_.])(\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?)(?!\()",
+            lambda m: "[." + m.group(1).replace("$", "").upper().replace(":", ":.") + "]",
+            part)
+    return "of:=" + "".join(parts)
+
+
+def _ods_cell_value(cell, formulas: bool) -> str:
+    formula = _attr(cell, "table", "formula", "")
+    if formulas and formula:
+        return _odf_formula_to_excel(formula)
+    vtype = _attr(cell, "office", "value-type", "")
+    if vtype in ("float", "percentage", "currency"):
+        v = _attr(cell, "office", "value", "")
+        if v:
+            try:
+                return format_cell_value(float(v))
+            except ValueError:
+                return v
+    if vtype == "boolean":
+        return "TRUE" if _attr(cell, "office", "boolean-value", "") == "true" else "FALSE"
+    if vtype == "date":
+        return _attr(cell, "office", "date-value", "") or _odf_inline_text(cell).strip()
+    if vtype == "time":
+        return _attr(cell, "office", "time-value", "") or _odf_inline_text(cell).strip()
+    texts = [_odf_inline_text(p).strip() for p in cell if _local(p.tag) in ("p", "h")]
+    return "\n".join(t for t in texts if t)
+
+
+def ods_to_rows(path, sheet_index=0, formulas=False) -> list[list[str]]:
+    """标准库解析 ods 第一个（或指定）工作表。
+
+    处理 ODF 的重复行/列压缩（number-*-repeated，LibreOffice 用它写大片空区，
+    忽略会错位、盲目展开会爆内存）：尾部空重复截断，中部如实展开并设上限。
+    formulas=True 返回公式文本（转成本机语法供引擎重算），否则返回缓存值。
+    """
+    zf = _open_office_zip(path, "ods")
+    with zf:
+        root = _zip_xml(zf, "content.xml")
+    sheet = root.find(".//office:spreadsheet", _ODF_NS)
+    if sheet is None:
+        raise OfficeError(f"不是有效的 ods（缺 office:spreadsheet）：{Path(path).name}")
+    tables = [c for c in sheet if _local(c.tag) == "table"]
+    if not tables:
+        raise OfficeError("这个 ods 里没有工作表")
+    if sheet_index >= len(tables):
+        raise OfficeError(f"只有 {len(tables)} 个工作表，没有第 {sheet_index + 1} 个")
+    raw_rows: list[tuple[list[str], int]] = []
+    for tr in tables[sheet_index].iter():
+        if _local(tr.tag) != "table-row":
+            continue
+        cells: list[tuple[str, int]] = []
+        for tc in tr:
+            if _local(tc.tag) not in ("table-cell", "covered-table-cell"):
+                continue
+            try:
+                repeat = max(1, int(_attr(tc, "table", "number-columns-repeated", "1") or 1))
+            except ValueError:
+                repeat = 1
+            cells.append((_ods_cell_value(tc, formulas), repeat))
+        while cells and not cells[-1][0].strip():
+            cells.pop()  # 尾部空列（含大重复）不占位
+        row: list[str] = []
+        for val, repeat in cells:
+            if len(row) + repeat > 4096:
+                raise OfficeError("ods 列数异常过多，已拒绝打开")
+            row.extend([val] * repeat)
+        try:
+            rrepeat = max(1, int(_attr(tr, "table", "number-rows-repeated", "1") or 1))
+        except ValueError:
+            rrepeat = 1
+        raw_rows.append((row, rrepeat))
+    while raw_rows and not any(c.strip() for c in raw_rows[-1][0]):
+        raw_rows.pop()  # 尾部空行（含百万级重复）截断
+    rows: list[list[str]] = []
+    for row, repeat in raw_rows:
+        if len(rows) + repeat > 100000:
+            raise OfficeError("ods 行数异常过多，已拒绝打开")
+        for _ in range(repeat):
+            rows.append(list(row))
+    return rows
+
+
+def ods_computed_rows(path) -> list[list[str]]:
+    """ods 读成显示值：公式本机重算，算不出回退文件缓存值（同 xlsx 策略）。"""
+    formula_rows = ods_to_rows(path, formulas=True)
+    cached_rows = ods_to_rows(path, formulas=False)
+    computed = evaluate_table(formula_rows)
+    for r, row in enumerate(formula_rows):
+        for c, raw in enumerate(row):
+            if str(raw or "").strip().startswith("=") and _is_error(computed[r][c]):
+                cached = (cached_rows[r][c]
+                          if r < len(cached_rows) and c < len(cached_rows[r]) else "")
+                if cached and not str(cached).startswith("="):
+                    computed[r][c] = cached
+    return computed
+
+
+def table_computed_rows(path) -> list[list[str]]:
+    ext = Path(path).suffix.lower()
+    if ext == ".xlsx":
+        return xlsx_computed_rows(path)
+    if ext == ".ods":
+        return ods_computed_rows(path)
+    return evaluate_table(read_table(path))
+
+
+# ---- 页面设置 / 打印预览数据（学 Word/WPS/LibreOffice 的页面设置分组）----
+PAPER_SIZES_MM = {"A3": (297.0, 420.0), "A4": (210.0, 297.0), "A5": (148.0, 210.0),
+                  "B5": (176.0, 250.0), "LETTER": (215.9, 279.4),
+                  "LEGAL": (215.9, 355.6)}
+
+
+def normalize_page_setup(paper="A4", orientation="portrait", margins_mm=20.0,
+                         font_size_pt=11.0, line_spacing=1.15) -> dict:
+    """校验并规范化页面设置：纸张/方向/边距/字号/行距，非法值人话报错。"""
+    paper_key = str(paper or "A4").strip().upper()
+    if paper_key not in PAPER_SIZES_MM:
+        raise OfficeError(f"纸张不认识：{paper}（可用 {'/'.join(PAPER_SIZES_MM)}）")
+    orient = str(orientation or "portrait").strip().lower()
+    orient = {"portrait": "portrait", "纵向": "portrait", "竖向": "portrait",
+              "landscape": "landscape", "横向": "landscape"}.get(orient)
+    if orient is None:
+        raise OfficeError(f"方向不认识：{orientation}（portrait 纵向 / landscape 横向）")
+    if isinstance(margins_mm, dict):
+        margins = {k: float(margins_mm.get(k, 20.0))
+                   for k in ("top", "bottom", "left", "right")}
+    else:
+        margins = {k: float(margins_mm) for k in ("top", "bottom", "left", "right")}
+    if any(v < 0 or v > 100 for v in margins.values()):
+        raise OfficeError("页边距要在 0~100mm 之间")
+    font_size_pt = float(font_size_pt)
+    line_spacing = float(line_spacing)
+    if not 6 <= font_size_pt <= 72:
+        raise OfficeError("字号要在 6~72pt 之间")
+    if not 0.8 <= line_spacing <= 3:
+        raise OfficeError("行距倍数要在 0.8~3 之间")
+    w, h = PAPER_SIZES_MM[paper_key]
+    if orient == "landscape":
+        w, h = h, w
+    content_w = w - margins["left"] - margins["right"]
+    content_h = h - margins["top"] - margins["bottom"]
+    if content_w < 30 or content_h < 30:
+        raise OfficeError("边距太大，正文区不足 30mm，请减小边距或换大纸")
+    return {"paper": paper_key, "orientation": orient,
+            "width_mm": round(w, 1), "height_mm": round(h, 1),
+            "margins_mm": {k: round(v, 1) for k, v in margins.items()},
+            "content_width_mm": round(content_w, 1),
+            "content_height_mm": round(content_h, 1),
+            "font_size_pt": font_size_pt, "line_spacing": line_spacing}
+
+
+def _parse_length_mm(value: str):
+    m = re.fullmatch(r"([\d.]+)\s*(mm|cm|in|pt|pc)?", (value or "").strip())
+    if not m:
+        return None
+    num, unit = float(m.group(1)), m.group(2) or "mm"
+    return num * {"mm": 1, "cm": 10, "in": 25.4, "pt": 25.4 / 72, "pc": 25.4 / 6}[unit]
+
+
+def page_setup_from_document(path) -> dict | None:
+    """从 docx/odt/ods/xlsx 里读已存的页面设置（纸张/方向/边距），读不到返回 None。"""
+    ext = Path(path).suffix.lower()
+    try:
+        if ext in (".odt", ".ods"):
+            zf = _open_office_zip(path, ext[1:])
+            with zf:
+                names = zf.namelist()
+                root = _zip_xml(zf, "styles.xml" if "styles.xml" in names else "content.xml")
+            for el in root.iter():
+                if _local(el.tag) == "page-layout-properties":
+                    w = _parse_length_mm(_attr(el, "fo", "page-width", ""))
+                    h = _parse_length_mm(_attr(el, "fo", "page-height", ""))
+                    margins = {k: _parse_length_mm(_attr(el, "fo", f"margin-{k}", ""))
+                               for k in ("top", "bottom", "left", "right")}
+                    if w and h:
+                        return {"width_mm": round(w, 1), "height_mm": round(h, 1),
+                                "orientation": "landscape" if w > h else "portrait",
+                                "margins_mm": {k: (round(v, 1) if v is not None else None)
+                                               for k, v in margins.items()},
+                                "source": ext}
+        elif ext == ".docx":
+            zf = _open_office_zip(path, "docx")
+            with zf:
+                root = _zip_xml(zf, "word/document.xml")
+            sect = root.find(".//w:sectPr", _NS)
+            if sect is not None:
+                pg = sect.find("w:pgSz", _NS)
+                mar = sect.find("w:pgMar", _NS)
+                if pg is not None:
+                    tw = lambda v: round(int(v) * 25.4 / 1440, 1) if v else None
+                    return {"width_mm": tw(pg.get(f"{{{_NS['w']}}}w")),
+                            "height_mm": tw(pg.get(f"{{{_NS['w']}}}h")),
+                            "orientation": pg.get(f"{{{_NS['w']}}}orient", "portrait"),
+                            "margins_mm": {k: tw(mar.get(f"{{{_NS['w']}}}{k}"))
+                                           if mar is not None else None
+                                           for k in ("top", "bottom", "left", "right")},
+                            "source": ext}
+        elif ext == ".xlsx":
+            zf = _open_office_zip(path, "xlsx")
+            with zf:
+                sheets = sorted(n for n in zf.namelist()
+                                if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n))
+                if not sheets:
+                    return None
+                root = _zip_xml(zf, sheets[0])
+            setup = root.find("s:pageSetup", _NS)
+            mar = root.find("s:pageMargins", _NS)
+            paper_sizes = {1: "LETTER", 5: "LEGAL", 8: "A3", 9: "A4", 11: "A5"}
+            if setup is not None or mar is not None:
+                inches = lambda v: round(float(v) * 25.4, 1) if v else None
+                return {"paper": paper_sizes.get(
+                            int(setup.get("paperSize", "0")) if setup is not None else 0),
+                        "orientation": (setup.get("orientation", "portrait")
+                                        if setup is not None else "portrait"),
+                        "margins_mm": {k: inches(mar.get(k)) if mar is not None else None
+                                       for k in ("top", "bottom", "left", "right")},
+                        "source": ext}
+    except OfficeError:
+        return None
+    return None
+
+
+def print_preview_data(text="", path=None, paper="A4", orientation="portrait",
+                       margins_mm=20.0, font_size_pt=11.0, line_spacing=1.15) -> dict:
+    """打印预览数据层：纸张/边距/方向 + 每行字数、每页行数、估算页数。
+
+    诚实边界：这是按字宽模型估算（中文全角、英文约半角），不是排版引擎渲染；
+    真实分页受字体/图片/表格影响，打印前请在 WPS/LibreOffice 预览确认。
+    给 path 时读该文件正文，并附文件里已存的页面设置（document_setup）。
+    """
+    doc_setup = None
+    if path is not None:
+        doc_setup = page_setup_from_document(path)
+        paragraphs = document_paragraphs(path)
+        text = "\n".join(paragraphs)
+    setup = normalize_page_setup(paper, orientation, margins_mm,
+                                 font_size_pt, line_spacing)
+    font_mm = setup["font_size_pt"] * 25.4 / 72
+    capacity = setup["content_width_mm"] / font_mm  # 全角字数/行
+    lines_per_page = max(1, int(setup["content_height_mm"]
+                                // (font_mm * setup["line_spacing"])))
+    total_lines = 0
+    para_count = 0
+    for para in (text or "").splitlines():
+        stripped = para.strip()
+        if not stripped:
+            total_lines += 1
+            continue
+        para_count += 1
+        width = sum(1.0 if ord(ch) >= 0x2E80 else 0.3 if ch == " " else 0.55
+                    for ch in stripped)
+        factor = 1.6 if stripped.startswith("# ") else 1.3 if stripped.startswith("##") else 1.0
+        total_lines += max(1, math.ceil(width * factor / capacity))
+    total_lines = max(total_lines, 1)
+    warnings = []
+    if min(setup["margins_mm"].values()) < 10:
+        warnings.append("边距小于 10mm，部分打印机可能裁边")
+    if setup["orientation"] == "landscape":
+        warnings.append("横向打印请确认打印机纸张方向一致")
+    return {**setup, "chars_per_line_est": int(capacity),
+            "lines_per_page": lines_per_page, "paragraphs": para_count,
+            "chars": len(text or ""), "lines_est": total_lines,
+            "pages_est": math.ceil(total_lines / lines_per_page),
+            "document_setup": doc_setup, "warnings": warnings,
+            "note": "页数为字宽模型估算，不是排版渲染；打印前请在 WPS/LibreOffice 预览确认"}
+
+
+def _odf_page_layout_xml(setup: dict) -> str:
+    m = setup["margins_mm"]
+    return (
+        '<style:page-layout style:name="PageLayout">'
+        f'<style:page-layout-properties fo:page-width="{setup["width_mm"]}mm" '
+        f'fo:page-height="{setup["height_mm"]}mm" '
+        f'style:print-orientation="{setup["orientation"]}" '
+        f'fo:margin-top="{m["top"]}mm" fo:margin-bottom="{m["bottom"]}mm" '
+        f'fo:margin-left="{m["left"]}mm" fo:margin-right="{m["right"]}mm"/>'
+        '</style:page-layout>')
+
+
+def _write_odf_package(out, ext: str, content_xml: str, title="", author="",
+                       setup: dict | None = None) -> Path:
+    """写 ODF 包：mimetype 必须第一条且不压缩（规范要求，LibreOffice 靠它识别）。"""
+    setup = setup or normalize_page_setup()
+    meta = ('<?xml version="1.0" encoding="UTF-8"?>'
+            '<office:document-meta xmlns:office="' + _ODF_NS["office"] + '" '
+            'xmlns:dc="' + _ODF_NS["dc"] + '" xmlns:meta="' + _ODF_NS["meta"] + '" '
+            'office:version="1.2"><office:meta>'
+            f'<dc:title>{xml_escape(title)}</dc:title>'
+            f'<dc:creator>{xml_escape(author)}</dc:creator>'
+            f'<meta:generator>puppy-office {VERSION}</meta:generator>'
+            '</office:meta></office:document-meta>')
+    styles = ('<?xml version="1.0" encoding="UTF-8"?>'
+              '<office:document-styles xmlns:office="' + _ODF_NS["office"] + '" '
+              'xmlns:style="' + _ODF_NS["style"] + '" xmlns:fo="' + _ODF_NS["fo"] + '" '
+              'office:version="1.2"><office:styles>'
+              '<style:default-style style:family="paragraph">'
+              '<style:text-properties style:font-name="Microsoft YaHei" '
+              'fo:font-size="11pt"/></style:default-style>'
+              '<style:style style:name="Standard" style:family="paragraph"/>'
+              '</office:styles><office:automatic-styles>'
+              + _odf_page_layout_xml(setup) +
+              '</office:automatic-styles><office:master-styles>'
+              '<style:master-page style:name="Default" '
+              'style:page-layout-name="PageLayout"/></office:master-styles>'
+              '</office:document-styles>')
+    manifest = ('<?xml version="1.0" encoding="UTF-8"?>'
+                '<manifest:manifest xmlns:manifest="' + _ODF_NS["manifest"] + '" '
+                'manifest:version="1.2">'
+                f'<manifest:file-entry manifest:full-path="/" '
+                f'manifest:media-type="{_ODF_MIME[ext]}"/>'
+                '<manifest:file-entry manifest:full-path="content.xml" '
+                'manifest:media-type="text/xml"/>'
+                '<manifest:file-entry manifest:full-path="styles.xml" '
+                'manifest:media-type="text/xml"/>'
+                '<manifest:file-entry manifest:full-path="meta.xml" '
+                'manifest:media-type="text/xml"/></manifest:manifest>')
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out, "w") as zf:
+        zf.writestr(zipfile.ZipInfo("mimetype"), _ODF_MIME[ext],
+                    compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/manifest.xml", manifest, zipfile.ZIP_DEFLATED)
+        zf.writestr("content.xml", content_xml, zipfile.ZIP_DEFLATED)
+        zf.writestr("styles.xml", styles, zipfile.ZIP_DEFLATED)
+        zf.writestr("meta.xml", meta, zipfile.ZIP_DEFLATED)
+    return out
+
+
+_ODF_AUTO_STYLES = (
+    '<office:automatic-styles>'
+    '<style:style style:name="T_bold" style:family="text">'
+    '<style:text-properties fo:font-weight="bold"/></style:style>'
+    '<style:style style:name="T_italic" style:family="text">'
+    '<style:text-properties fo:font-style="italic"/></style:style>'
+    '<style:style style:name="T_bolditalic" style:family="text">'
+    '<style:text-properties fo:font-weight="bold" fo:font-style="italic"/></style:style>'
+    '<style:style style:name="T_strike" style:family="text">'
+    '<style:text-properties style:text-line-through-style="solid"/></style:style>'
+    '<style:style style:name="T_underline" style:family="text">'
+    '<style:text-properties style:text-underline-style="solid" '
+    'style:text-underline-width="auto" style:text-underline-color="font-color"/></style:style>'
+    '<style:style style:name="T_code" style:family="text">'
+    '<style:text-properties style:font-name="Consolas" fo:background-color="#f0f0f0"/>'
+    '</style:style>'
+    '<style:style style:name="P_quote" style:family="paragraph">'
+    '<style:paragraph-properties fo:margin-left="0.8cm"/>'
+    '<style:text-properties fo:color="#555555" fo:font-style="italic"/></style:style>'
+    '<style:style style:name="P_code" style:family="paragraph">'
+    '<style:paragraph-properties fo:background-color="#f0f0f0"/>'
+    '<style:text-properties style:font-name="Consolas" fo:font-size="10pt"/></style:style>'
+    '<style:style style:name="Cell_header" style:family="table-cell">'
+    '<style:table-cell-properties fo:background-color="#dbeafe" '
+    'fo:border="0.05pt solid #999999"/>'
+    '<style:text-properties fo:font-weight="bold"/></style:style>'
+    '<style:style style:name="Cell_normal" style:family="table-cell">'
+    '<style:table-cell-properties fo:border="0.05pt solid #999999"/></style:style>'
+    '</office:automatic-styles>')
+
+
+def _odf_inline_xml(text: str) -> str:
+    """Markdown 行内格式 -> ODF span/a（链接只放行 http/https/mailto）。"""
+    out, pos = [], 0
+    for m in _INLINE_RE.finditer(text):
+        if m.start() > pos:
+            out.append(xml_escape(text[pos:m.start()]))
+        tok = m.group(0)
+        if tok.startswith("`"):
+            out.append(f'<text:span text:style-name="T_code">{xml_escape(tok[1:-1])}</text:span>')
+        elif tok.startswith("["):
+            lm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
+            url = lm.group(2)
+            if re.match(r"^(https?://|mailto:)", url):
+                out.append(f'<text:a xlink:href="{xml_escape(url, {chr(34): chr(38)+chr(113)+chr(117)+chr(111)+chr(116)+chr(59)})}" '
+                           f'xlink:type="simple">{_odf_inline_xml(lm.group(1))}</text:a>')
+            else:
+                out.append(xml_escape(lm.group(1)))
+        elif tok.startswith("**"):
+            inner = tok[2:-2]
+            style = "T_bolditalic" if inner.startswith("*") and inner.endswith("*") else "T_bold"
+            inner = inner[1:-1] if style == "T_bolditalic" else inner
+            out.append(f'<text:span text:style-name="{style}">{_odf_inline_xml(inner)}</text:span>')
+        elif tok.startswith("~~"):
+            out.append(f'<text:span text:style-name="T_strike">{_odf_inline_xml(tok[2:-2])}</text:span>')
+        elif tok.startswith("<u>"):
+            out.append(f'<text:span text:style-name="T_underline">{_odf_inline_xml(tok[3:-4])}</text:span>')
+        else:
+            out.append(f'<text:span text:style-name="T_italic">{_odf_inline_xml(tok[1:-1])}</text:span>')
+        pos = m.end()
+    if pos < len(text):
+        out.append(xml_escape(text[pos:]))
+    return "".join(out)
+
+
+def md_to_odt(text: str, out, title="", author="", page_setup=None) -> Path:
+    """Markdown/纯文本 -> odt：标题/粗斜删下划线/链接/列表/任务/表格/引用/代码块。
+
+    标准库生成真 ODF 包（mimetype 首条不压缩、manifest、页面设置），
+    LibreOffice/WPS 打开即有排版；结构化排版不是所见即所得编辑（诚实边界）。
+    """
+    setup = page_setup if isinstance(page_setup, dict) and "width_mm" in page_setup \
+        else normalize_page_setup(**(page_setup or {}))
+    body: list[str] = []
+    lines = (text or "").splitlines()
+    i = 0
+    list_stack: list[int] = []  # 已打开的列表层级
+
+    def close_lists(to_level=-1):
+        while list_stack and list_stack[-1] > to_level:
+            body.append("</text:list-item></text:list>")
+            list_stack.pop()
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            close_lists()
+            i += 1
+            code = []
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code.append(lines[i])
+                i += 1
+            i += 1
+            for code_line in code or [""]:
+                body.append(f'<text:p text:style-name="P_code">{xml_escape(code_line)}</text:p>')
+            continue
+        if not stripped:
+            close_lists()
+            i += 1
+            continue
+        if stripped == "[TOC]":
+            close_lists()
+            for entry in doc_toc(text):
+                body.append("<text:p>" + "　" * (entry["level"] - 1)
+                            + xml_escape(entry["text"]) + "</text:p>")
+            i += 1
+            continue
+        if re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", stripped):
+            close_lists()
+            body.append("<text:p>————————</text:p>")
+            i += 1
+            continue
+        # 表格：当前行 + 分隔行
+        if "|" in line and i + 1 < len(lines) and _is_table_sep(lines[i + 1]):
+            close_lists()
+            header = _split_table_row(line)
+            i += 2
+            rows = [header]
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                rows.append(_split_table_row(lines[i]))
+                i += 1
+            width = max(len(r) for r in rows)
+            cells_xml = []
+            for ri, row in enumerate(rows):
+                row = row + [""] * (width - len(row))
+                style = "Cell_header" if ri == 0 else "Cell_normal"
+                cells_xml.append("<table:table-row>" + "".join(
+                    f'<table:table-cell table:style-name="{style}">'
+                    f"<text:p>{_odf_inline_xml(c)}</text:p></table:table-cell>"
+                    for c in row) + "</table:table-row>")
+            body.append('<table:table table:name="Table1">'
+                        + '<table:table-column/>' * width
+                        + "".join(cells_xml) + "</table:table>")
+            continue
+        m = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+        if m:
+            close_lists()
+            level = len(m.group(1))
+            body.append(f'<text:h text:outline-level="{level}">'
+                        f'{_odf_inline_xml(m.group(2).strip())}</text:h>')
+            i += 1
+            continue
+        m = re.match(r"^(\s*)(?:[-*+]|\d+[.)])\s+(.*)$", line)
+        if m:
+            level = len(m.group(1).replace("\t", "  ")) // 2
+            content = m.group(2)
+            task = re.match(r"^\[( |x|X)\]\s+(.*)$", content)
+            if task:
+                content = ("☑ " if task.group(1).lower() == "x" else "☐ ") + task.group(2)
+            if not list_stack or level > list_stack[-1]:
+                body.append("<text:list><text:list-item>")
+                list_stack.append(level)
+            elif level == list_stack[-1]:
+                body.append("</text:list-item><text:list-item>")
+            else:
+                close_lists(level)
+                body.append("</text:list-item><text:list-item>")
+            body.append(f"<text:p>{_odf_inline_xml(content)}</text:p>")
+            i += 1
+            continue
+        close_lists()
+        if stripped.startswith(">"):
+            body.append(f'<text:p text:style-name="P_quote">'
+                        f'{_odf_inline_xml(stripped.lstrip("> ").strip())}</text:p>')
+        else:
+            body.append(f"<text:p>{_odf_inline_xml(stripped)}</text:p>")
+        i += 1
+    close_lists()
+    content = ('<?xml version="1.0" encoding="UTF-8"?>'
+               '<office:document-content xmlns:office="' + _ODF_NS["office"] + '" '
+               'xmlns:text="' + _ODF_NS["text"] + '" xmlns:table="' + _ODF_NS["table"] + '" '
+               'xmlns:style="' + _ODF_NS["style"] + '" xmlns:fo="' + _ODF_NS["fo"] + '" '
+               'xmlns:xlink="' + _ODF_NS["xlink"] + '" office:version="1.2">'
+               + _ODF_AUTO_STYLES
+               + '<office:body><office:text>' + "".join(body)
+               + '</office:text></office:body></office:document-content>')
+    return _write_odf_package(out, ".odt", content, title=title or Path(out).stem,
+                              author=author, setup=setup)
+
+
+def text_to_odt(text: str, out, title="", author="") -> Path:
+    return md_to_odt(text, out, title=title, author=author)
+
+
+def rows_to_ods(rows, out, sheet_name="Sheet1", page_setup=None) -> Path:
+    """rows -> ods：数字/布尔真类型，=公式存 OpenFormula + 缓存值（同 xlsx 策略）。"""
+    setup = page_setup if isinstance(page_setup, dict) and "width_mm" in page_setup \
+        else normalize_page_setup(**(page_setup or {}))
+    computed = None
+    if any(str(v).strip().startswith("=") for row in rows for v in row if v is not None):
+        computed = evaluate_table_values(rows)
+    width = max((len(r) for r in rows), default=0)
+    col_widths = []
+    for ci in range(width):
+        longest = max((len(str(r[ci])) if ci < len(r) else 0) for r in rows) if rows else 8
+        col_widths.append(min(12.0, max(2.2, longest * 0.45)))
+    auto = ['<office:automatic-styles>']
+    for ci, w in enumerate(col_widths):
+        auto.append(f'<style:style style:name="Col{ci}" style:family="table-column">'
+                    f'<style:table-column-properties style:column-width="{w:.1f}cm"/></style:style>')
+    auto.append('<style:style style:name="Cell_header" style:family="table-cell">'
+                '<style:table-cell-properties fo:background-color="#dbeafe"/>'
+                '<style:text-properties fo:font-weight="bold"/></style:style>')
+    auto.append('</office:automatic-styles>')
+    trs = []
+    for ri, row in enumerate(rows):
+        cells = []
+        for ci in range(width):
+            val = row[ci] if ci < len(row) else ""
+            s = "" if val is None else str(val)
+            style = ' table:style-name="Cell_header"' if ri == 0 else ""
+            if s.strip().startswith("=") and computed is not None:
+                result = computed[ri][ci] if ci < len(computed[ri]) else ""
+                formula = xml_escape(_excel_formula_to_odf(s.strip()), {'"': "&quot;"})
+                if isinstance(result, bool):
+                    cells.append(f'<table:table-cell{style} table:formula="{formula}" '
+                                 f'office:value-type="boolean" '
+                                 f'office:boolean-value="{"true" if result else "false"}">'
+                                 f'<text:p>{"TRUE" if result else "FALSE"}</text:p>'
+                                 '</table:table-cell>')
+                elif isinstance(result, (int, float)):
+                    cells.append(f'<table:table-cell{style} table:formula="{formula}" '
+                                 f'office:value-type="float" office:value="{result:g}">'
+                                 f'<text:p>{format_cell_value(result)}</text:p>'
+                                 '</table:table-cell>')
+                else:
+                    display = "" if result is None else str(result)
+                    cells.append(f'<table:table-cell{style} table:formula="{formula}" '
+                                 f'office:value-type="string">'
+                                 f'<text:p>{xml_escape(display)}</text:p></table:table-cell>')
+                continue
+            if s.strip().upper() in ("TRUE", "FALSE") and s.strip():
+                cells.append(f'<table:table-cell{style} office:value-type="boolean" '
+                             f'office:boolean-value="{s.strip().lower()}">'
+                             f'<text:p>{s.strip().upper()}</text:p></table:table-cell>')
+                continue
+            try:
+                num = float(s.replace(",", "")) if s.strip() else None
+            except ValueError:
+                num = None
+            if num is not None and s.strip() and not re.match(r"^0\d", s.strip()):
+                cells.append(f'<table:table-cell{style} office:value-type="float" '
+                             f'office:value="{num:g}"><text:p>{xml_escape(s)}</text:p>'
+                             '</table:table-cell>')
+            elif s:
+                cells.append(f'<table:table-cell{style} office:value-type="string">'
+                             f'<text:p>{xml_escape(s)}</text:p></table:table-cell>')
+            else:
+                cells.append(f'<table:table-cell{style}/>')
+        trs.append("<table:table-row>" + "".join(cells) + "</table:table-row>")
+    safe_name = xml_escape(str(sheet_name or "Sheet1")[:31])
+    content = ('<?xml version="1.0" encoding="UTF-8"?>'
+               '<office:document-content xmlns:office="' + _ODF_NS["office"] + '" '
+               'xmlns:text="' + _ODF_NS["text"] + '" xmlns:table="' + _ODF_NS["table"] + '" '
+               'xmlns:style="' + _ODF_NS["style"] + '" xmlns:fo="' + _ODF_NS["fo"] + '" '
+               'xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" '
+               'office:version="1.2">' + "".join(auto)
+               + f'<office:body><office:spreadsheet><table:table table:name="{safe_name}">'
+               + "".join(f'<table:table-column table:style-name="Col{ci}"/>'
+                         for ci in range(width))
+               + "".join(trs)
+               + '</table:table></office:spreadsheet></office:body>'
+               '</office:document-content>')
+    return _write_odf_package(out, ".ods", content, title=Path(out).stem, setup=setup)
+
+
+def odf_info(path) -> dict:
+    """odt/ods 基本信息：类型/标题/作者/段落或行数/页面设置/批注修订数。"""
+    ext = Path(path).suffix.lower()
+    if ext not in _ODF_MIME:
+        raise OfficeError(f"只支持 odt/ods 信息：{Path(path).name}")
+    zf = _open_office_zip(path, ext[1:])
+    with zf:
+        names = zf.namelist()
+        mime = zf.read("mimetype").decode("utf-8", "replace").strip() \
+            if "mimetype" in names else ""
+        title = author = ""
+        if "meta.xml" in names:
+            meta = _zip_xml(zf, "meta.xml")
+            for el in meta.iter():
+                if _local(el.tag) == "title" and el.text:
+                    title = el.text
+                if _local(el.tag) == "creator" and el.text:
+                    author = el.text
+    info = {"file": str(path), "format": ext[1:], "mimetype": mime,
+            "title": title, "author": author,
+            "page_setup": page_setup_from_document(path)}
+    if ext == ".odt":
+        text = odt_to_text(path)
+        info.update({"paragraphs": len([l for l in text.splitlines() if l.strip()]),
+                     "chars": len(text)})
+    else:
+        rows = ods_to_rows(path)
+        info.update({"rows": len(rows),
+                     "columns": max((len(r) for r in rows), default=0)})
+    review = document_review(path)
+    info["comments"] = len(review["comments"])
+    info["revisions"] = len(review["revisions"])
+    return info
+
+
+# ---- 文档段落提取 / 文档比较（学 LibreOffice/ONLYOFFICE/WPS 比较，段落级）----
+def document_paragraphs(path) -> list[str]:
+    """把文档抽成段落列表供比较/预览：docx/odt/txt/md/pdf/表格/演示都认。"""
+    p = Path(path)
+    if not p.exists():
+        raise OfficeError(f"文件不存在：{p}")
+    ext = p.suffix.lower()
+    if ext == ".docx":
+        text = docx_to_text(p)
+    elif ext == ".odt":
+        text = odt_to_text(p)
+    elif ext in (".txt", ".md", ".markdown"):
+        text = read_text_file(p)
+    elif ext == ".pdf":
+        text = pdf_extract_text(p)
+    elif ext in (".csv", ".tsv", ".xlsx", ".ods"):
+        rows = table_computed_rows(p)
+        return [" | ".join(r).strip(" |") for r in rows if any(c.strip() for c in r)]
+    elif ext == ".pptx":
+        return [" ".join(s["texts"]).strip() for s in pptx_outline(p) if s["texts"]]
+    else:
+        raise OfficeError(f"暂不支持比较这种文件：{p.name}"
+                          "（docx/odt/txt/md/pdf/csv/xlsx/ods/pptx）")
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
+    if len(blocks) <= 1:
+        return [l.strip() for l in text.splitlines() if l.strip()]
+    # 块内多行（如列表）逐行成段，比较粒度更细
+    paras: list[str] = []
+    for block in blocks:
+        paras.extend(l.strip() for l in block.splitlines() if l.strip())
+    return paras
+
+
+def _word_diff(old: str, new: str) -> list[dict]:
+    """段内词级差异：中文按字、英文按词，标出增/删片段。"""
+    tokenize = lambda s: re.findall(r"[A-Za-z0-9]+|[^\sA-Za-z0-9]", s)
+    old_t, new_t = tokenize(old), tokenize(new)
+    out = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            None, old_t, new_t, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        if i2 > i1:
+            out.append({"op": "deleted", "text": "".join(old_t[i1:i2])})
+        if j2 > j1:
+            out.append({"op": "added", "text": "".join(new_t[j1:j2])})
+    return out
+
+
+def compare_paragraphs(old: list[str], new: list[str],
+                       include_unchanged=False) -> dict:
+    """段落级 diff：增/删/改（改带相似度与词级差异），学比较面板的汇总。"""
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    changes: list[dict] = []
+    summary = {"old_paragraphs": len(old), "new_paragraphs": len(new),
+               "added": 0, "deleted": 0, "modified": 0, "unchanged": 0}
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            summary["unchanged"] += i2 - i1
+            if include_unchanged:
+                for k in range(i2 - i1):
+                    changes.append({"type": "unchanged", "old_index": i1 + k + 1,
+                                    "new_index": j1 + k + 1, "old_text": old[i1 + k],
+                                    "new_text": new[j1 + k], "similarity": 1.0,
+                                    "word_diff": []})
+        elif tag == "delete":
+            for i in range(i1, i2):
+                summary["deleted"] += 1
+                changes.append({"type": "deleted", "old_index": i + 1,
+                                "new_index": None, "old_text": old[i],
+                                "new_text": "", "similarity": 0.0, "word_diff": []})
+        elif tag == "insert":
+            for j in range(j1, j2):
+                summary["added"] += 1
+                changes.append({"type": "added", "old_index": None,
+                                "new_index": j + 1, "old_text": "",
+                                "new_text": new[j], "similarity": 0.0,
+                                "word_diff": []})
+        else:  # replace：成对的算修改，多出的算增/删
+            paired = min(i2 - i1, j2 - j1)
+            for k in range(paired):
+                o, n = old[i1 + k], new[j1 + k]
+                summary["modified"] += 1
+                changes.append({
+                    "type": "modified", "old_index": i1 + k + 1,
+                    "new_index": j1 + k + 1, "old_text": o, "new_text": n,
+                    "similarity": round(difflib.SequenceMatcher(
+                        None, o, n, autojunk=False).ratio(), 3),
+                    "word_diff": _word_diff(o, n)})
+            for i in range(i1 + paired, i2):
+                summary["deleted"] += 1
+                changes.append({"type": "deleted", "old_index": i + 1,
+                                "new_index": None, "old_text": old[i],
+                                "new_text": "", "similarity": 0.0, "word_diff": []})
+            for j in range(j1 + paired, j2):
+                summary["added"] += 1
+                changes.append({"type": "added", "old_index": None,
+                                "new_index": j + 1, "old_text": "",
+                                "new_text": new[j], "similarity": 0.0,
+                                "word_diff": []})
+    return {"summary": summary, "changes": changes}
+
+
+def compare_documents(old_path, new_path, include_unchanged=False) -> dict:
+    """比较两份文档（可跨格式，如 docx vs odt），只报告不改原文件。"""
+    result = compare_paragraphs(document_paragraphs(old_path),
+                                document_paragraphs(new_path),
+                                include_unchanged=include_unchanged)
+    result["old"] = str(old_path)
+    result["new"] = str(new_path)
+    result["note"] = ("段落级比较：格式/图片/表格结构差异不在内；"
+                      "接受/拒绝修订请回 WPS/LibreOffice 处理")
+    return result
+
+
+def format_compare(result: dict, fmt="md") -> str:
+    fmt = (fmt or "md").lower()
+    if fmt == "json":
+        return json.dumps(result, ensure_ascii=False, indent=1) + "\n"
+    s = result["summary"]
+    head = (f"文档比较：旧 {s['old_paragraphs']} 段 → 新 {s['new_paragraphs']} 段；"
+            f"新增 {s['added']}、删除 {s['deleted']}、修改 {s['modified']}、"
+            f"未变 {s['unchanged']}")
+    lines = [f"# {head}" if fmt == "md" else head, ""]
+    if not result["changes"]:
+        lines.append("两份文档段落完全一致。")
+    marks = {"added": "+", "deleted": "-", "modified": "~", "unchanged": "="}
+    labels = {"added": "新增", "deleted": "删除", "modified": "修改",
+              "unchanged": "未变"}
+    for c in result["changes"]:
+        where = (f"旧第{c['old_index']}段" if c["old_index"] else "") + \
+                (" → " if c["old_index"] and c["new_index"] else "") + \
+                (f"新第{c['new_index']}段" if c["new_index"] else "")
+        lines.append(f"{marks[c['type']]} [{labels[c['type']]}] {where}"
+                     + (f"（相似度 {c['similarity']}）"
+                        if c["type"] == "modified" else ""))
+        if c["old_text"]:
+            lines.append(f"  - {c['old_text']}")
+        if c["new_text"]:
+            lines.append(f"  + {c['new_text']}")
+        for wd in c.get("word_diff", []):
+            lines.append(f"    {'删' if wd['op'] == 'deleted' else '增'}：{wd['text']}")
+    lines.append("")
+    lines.append(result.get("note", ""))
+    return "\n".join(lines) + "\n"
+
+
+# ---- 修订/批注提取汇总（学审阅窗格；只提取不接受/拒绝，诚实说明范围）----
+def _review_summary(comments: list, revisions: list) -> dict:
+    by_author: dict[str, int] = {}
+    by_type: dict[str, int] = {}
+    for item in comments + revisions:
+        author = item.get("author") or "（未知作者）"
+        by_author[author] = by_author.get(author, 0) + 1
+        kind = item.get("type") or "comment"
+        by_type[kind] = by_type.get(kind, 0) + 1
+    return {"comments": len(comments), "revisions": len(revisions),
+            "by_author": by_author, "by_type": by_type}
+
+
+def _docx_review(zf: zipfile.ZipFile):
+    comments, revisions = [], []
+    names = zf.namelist()
+    anchored: dict[str, str] = {}
+    if "word/document.xml" in names:
+        root = _zip_xml(zf, "word/document.xml")
+        open_ids: dict[str, list[str]] = {}
+        for el in root.iter():
+            tag = _local(el.tag)
+            if tag == "commentRangeStart":
+                open_ids[el.get(f"{{{_NS['w']}}}id", "")] = []
+            elif tag == "commentRangeEnd":
+                cid = el.get(f"{{{_NS['w']}}}id", "")
+                anchored[cid] = "".join(open_ids.pop(cid, []))
+            elif tag == "t" and el.text:
+                for buf in open_ids.values():
+                    buf.append(el.text)
+        rev_tags = {"ins": "insertion", "del": "deletion",
+                    "moveFrom": "move-from", "moveTo": "move-to",
+                    "rPrChange": "format", "pPrChange": "paragraph-format"}
+        for el in root.iter():
+            tag = _local(el.tag)
+            if tag in rev_tags:
+                # 段落标记修订 w:pPr/w:rPr/w:ins 无正文，跳过空壳
+                if tag == "ins":
+                    text = "".join(t.text or "" for t in el.iter(f"{{{_NS['w']}}}t"))
+                elif tag == "del":
+                    text = "".join(t.text or ""
+                                   for t in el.iter(f"{{{_NS['w']}}}delText"))
+                else:
+                    text = "".join(t.text or "" for t in el.iter(f"{{{_NS['w']}}}t"))
+                if not text and tag in ("ins", "del"):
+                    continue
+                revisions.append({
+                    "type": rev_tags[tag],
+                    "id": el.get(f"{{{_NS['w']}}}id", ""),
+                    "author": el.get(f"{{{_NS['w']}}}author", ""),
+                    "date": el.get(f"{{{_NS['w']}}}date", ""), "text": text})
+    if "word/comments.xml" in names:
+        root = _zip_xml(zf, "word/comments.xml")
+        for el in root.iter(f"{{{_NS['w']}}}comment"):
+            cid = el.get(f"{{{_NS['w']}}}id", "")
+            comments.append({
+                "type": "comment", "id": cid,
+                "author": el.get(f"{{{_NS['w']}}}author", ""),
+                "date": el.get(f"{{{_NS['w']}}}date", ""),
+                "text": "\n".join(
+                    "".join(t.text or "" for t in p.iter(f"{{{_NS['w']}}}t"))
+                    for p in el.findall("w:p", _NS)).strip(),
+                "anchored_text": anchored.get(cid, "")})
+    return comments, revisions
+
+
+def _odf_review(zf: zipfile.ZipFile):
+    comments, revisions = [], []
+    root = _zip_xml(zf, "content.xml")
+    for el in root.iter():
+        if _local(el.tag) == "annotation":
+            author = date = ""
+            texts = []
+            for sub in el.iter():
+                stag = _local(sub.tag)
+                if stag == "creator" and sub.text:
+                    author = sub.text
+                elif stag == "date" and sub.text:
+                    date = sub.text
+                elif stag == "p":
+                    texts.append(_odf_inline_text(sub).strip())
+            comments.append({"type": "comment", "id": _attr(el, "office", "name", ""),
+                             "author": author, "date": date,
+                             "text": "\n".join(t for t in texts if t),
+                             "anchored_text": ""})
+        elif _local(el.tag) == "changed-region":
+            for change in el:
+                ctag = _local(change.tag)
+                if ctag not in ("insertion", "deletion", "format-change"):
+                    continue
+                author = date = ""
+                texts = []
+                for sub in change.iter():
+                    stag = _local(sub.tag)
+                    if stag == "creator" and sub.text:
+                        author = sub.text
+                    elif stag == "date" and sub.text:
+                        date = sub.text
+                    elif stag in ("p", "h"):
+                        texts.append(_odf_inline_text(sub).strip())
+                revisions.append({
+                    "type": ctag, "id": _attr(el, "text", "id", ""),
+                    "author": author, "date": date,
+                    "text": " ".join(t for t in texts if t)})
+        elif _local(el.tag) in ("cell-content-change", "insertion", "deletion",
+                                "movement") and _attr(el, "table", "id", ""):
+            # ods 表格修订（table:tracked-changes 下），粗粒度提取
+            author = date = ""
+            for sub in el.iter():
+                if _local(sub.tag) == "creator" and sub.text:
+                    author = sub.text
+                elif _local(sub.tag) == "date" and sub.text:
+                    date = sub.text
+            revisions.append({"type": _local(el.tag),
+                              "id": _attr(el, "table", "id", ""),
+                              "author": author, "date": date, "text": ""})
+    return comments, revisions
+
+
+def _xlsx_review(zf: zipfile.ZipFile):
+    comments, revisions = [], []
+    for name in sorted(zf.namelist()):
+        if re.fullmatch(r"xl/comments\d*\.xml", name):
+            root = _zip_xml(zf, name)
+            authors = ["".join(t.text or "" for t in a.iter())
+                       for a in root.iter() if _local(a.tag) == "author"]
+            for el in root.iter():
+                if _local(el.tag) != "comment":
+                    continue
+                try:
+                    author = authors[int(el.get("authorId", "0"))]
+                except (ValueError, IndexError):
+                    author = ""
+                comments.append({
+                    "type": "comment", "id": el.get("ref", ""), "author": author,
+                    "date": "",
+                    "text": "".join(t.text or "" for t in el.iter()
+                                    if _local(t.tag) == "t"),
+                    "anchored_text": el.get("ref", "")})
+        elif "threadedComments" in name and name.endswith(".xml"):
+            root = _zip_xml(zf, name)
+            for el in root.iter():
+                if _local(el.tag) == "threadedComment":
+                    comments.append({
+                        "type": "comment", "id": el.get("ref", ""),
+                        "author": el.get("personId", ""),
+                        "date": el.get("dT", ""),
+                        "text": "".join(t.text or "" for t in el.iter()
+                                        if _local(t.tag) == "t"),
+                        "anchored_text": el.get("ref", "")})
+        elif re.match(r"xl/revisions/", name) and name.endswith(".xml"):
+            root = _zip_xml(zf, name)
+            for el in root.iter():
+                if _local(el.tag) in ("rrc", "rcc", "rdc", "ric", "rmv"):
+                    revisions.append({
+                        "type": _local(el.tag), "id": el.get("ref", ""),
+                        "author": el.get("userName", ""),
+                        "date": el.get("dateTime", ""), "text": ""})
+    return comments, revisions
+
+
+def _pptx_review(zf: zipfile.ZipFile):
+    comments = []
+    authors: dict[str, str] = {}
+    if "ppt/commentAuthors.xml" in zf.namelist():
+        root = _zip_xml(zf, "ppt/commentAuthors.xml")
+        for el in root.iter():
+            if _local(el.tag) == "cmAuthor":
+                authors[el.get("id", "")] = el.get("name", "")
+    for name in sorted(zf.namelist()):
+        if re.fullmatch(r"ppt/comments/comment\d+\.xml", name):
+            root = _zip_xml(zf, name)
+            for el in root.iter():
+                if _local(el.tag) == "cm":
+                    comments.append({
+                        "type": "comment", "id": el.get("idx", ""),
+                        "author": authors.get(el.get("authorId", ""), ""),
+                        "date": el.get("dt", ""),
+                        "text": "".join(t.text or "" for t in el.iter()
+                                        if _local(t.tag) == "text"),
+                        "anchored_text": ""})
+    return comments, []
+
+
+def document_review(path) -> dict:
+    """提取修订/批注清单并汇总（作者/类型计数）。
+
+    支持：docx（w:ins/w:del/移动/格式修订 + comments.xml 含锚定原文）、
+    odt/ods（office:annotation + tracked-changes）、xlsx（批注/ threaded/
+    修订日志粗粒度）、pptx（幻灯批注）、pdf（批注清单复用）。
+    只提取报告，不接受/拒绝修订、不改文件；txt/md 无内嵌审阅层会明说。
+    """
+    p = Path(path)
+    if not p.exists():
+        raise OfficeError(f"文件不存在：{p}")
+    ext = p.suffix.lower()
+    notes: list[str] = []
+    if ext in (".txt", ".md", ".markdown", ".csv"):
+        comments, revisions = [], []
+        notes.append("纯文本/CSV 没有内嵌修订批注层；要审阅请用 docx/odt/pdf")
+    elif ext == ".pdf":
+        try:
+            items = pdf_list_annotations(p)
+        except OfficeError as e:
+            items = []
+            notes.append(f"PDF 批注读取受限：{e}")
+        comments = [{"type": i.get("kind", "annotation"), "id": str(i.get("page", "")),
+                     "author": i.get("author", ""), "date": "",
+                     "text": i.get("content", ""), "anchored_text": ""}
+                    for i in items]
+        revisions = []
+        notes.append("PDF 只有批注层，没有 Word 式修订记录")
+    elif ext in (".docx", ".odt", ".ods", ".xlsx", ".pptx"):
+        zf = _open_office_zip(p, ext[1:])
+        with zf:
+            if ext == ".docx":
+                comments, revisions = _docx_review(zf)
+                notes.append("段落标记/表格行修订等空壳记录已跳过；"
+                             "接受/拒绝请回 WPS/Word/LibreOffice")
+            elif ext in (".odt", ".ods"):
+                comments, revisions = _odf_review(zf)
+                notes.append("ODF 修订按 changed-region 提取；"
+                             "ods 表格修订为粗粒度（类型/作者/时间）")
+            elif ext == ".xlsx":
+                comments, revisions = _xlsx_review(zf)
+                notes.append("xlsx 修订日志为粗粒度提取；批注锚点为单元格坐标")
+            else:
+                comments, revisions = _pptx_review(zf)
+                notes.append("pptx 只有幻灯批注，没有修订记录")
+    else:
+        raise OfficeError(f"暂不支持提取审阅层：{p.name}"
+                          "（docx/odt/ods/xlsx/pptx/pdf/txt/md/csv）")
+    return {"file": str(p), "format": ext[1:], "comments": comments,
+            "revisions": revisions,
+            "summary": _review_summary(comments, revisions), "notes": notes}
+
+
+def format_review(review: dict, fmt="md") -> str:
+    fmt = (fmt or "md").lower()
+    if fmt == "json":
+        return json.dumps(review, ensure_ascii=False, indent=1) + "\n"
+    s = review["summary"]
+    lines = [f"{'# ' if fmt == 'md' else ''}修订/批注清单：{Path(review['file']).name}"
+             f"（批注 {s['comments']} 条、修订 {s['revisions']} 条）", ""]
+    if s["by_author"]:
+        lines.append("按作者：" + "、".join(f"{a} {n}" for a, n in s["by_author"].items()))
+    if s["by_type"]:
+        lines.append("按类型：" + "、".join(f"{t} {n}" for t, n in s["by_type"].items()))
+    if lines[-1]:
+        lines.append("")
+    for c in review["comments"]:
+        lines.append(f"- [批注] {c['author'] or '未知作者'} {c['date']}".rstrip()
+                     + (f"（锚定：{c['anchored_text']}）" if c.get("anchored_text") else ""))
+        if c["text"]:
+            lines.append(f"  {c['text']}")
+    for r in review["revisions"]:
+        lines.append(f"- [修订/{r['type']}] {r['author'] or '未知作者'} {r['date']}".rstrip())
+        if r["text"]:
+            lines.append(f"  {r['text']}")
+    if not review["comments"] and not review["revisions"]:
+        lines.append("（没有修订或批注）")
+    for note in review.get("notes", []):
+        lines.append(f"注：{note}")
+    return "\n".join(lines) + "\n"
+
+
+# ---- 宏：诚实不做，只检测不执行 ----
+MACRO_POLICY = (
+    "小狗办公不执行宏（VBA/StarBasic/JavaScript 宏都不跑）：宏是不可信代码，"
+    "能读写文件、联网、调用系统命令，LibreOffice/Collabora 默认也禁用或警告。"
+    "替代办法：批量转换、邮件合并、公式、文档比较/体检等内置功能覆盖常见自动化；"
+    "确需宏逻辑时，请在 LibreOffice/WPS 里审查代码后手动运行，或改写成本机脚本。")
+
+
+def macro_scan(path) -> dict:
+    """检测文件是否带宏部件（只看包内条目名，绝不执行/解压运行）。"""
+    p = Path(path)
+    if not p.exists():
+        raise OfficeError(f"文件不存在：{p}")
+    ext = p.suffix.lower()
+    entries: list[str] = []
+    if ext in (".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm",
+               ".odt", ".ods", ".odp"):
+        try:
+            zf = _open_office_zip(p, ext[1:])
+        except OfficeError:
+            return {"file": str(p), "has_macros": ext in (".docm", ".xlsm", ".pptm"),
+                    "entries": [], "executed": False, "policy": MACRO_POLICY,
+                    "note": "文件打不开，仅按扩展名判断"}
+        with zf:
+            for name in zf.namelist():
+                low = name.lower()
+                if ("vbaproject" in low or low.startswith("basic/")
+                        or "/basic/" in low or low.startswith("scripts/")
+                        or low.endswith((".bas", ".vba"))):
+                    entries.append(name)
+    has = bool(entries) or ext in (".docm", ".xlsm", ".pptm")
+    return {"file": str(p), "has_macros": has, "entries": entries,
+            "executed": False, "policy": MACRO_POLICY,
+            "note": "检测到宏部件，已忽略不执行" if has else "未检测到宏部件"}
+
+
+# ---- 批量转换增强（目录/多文件、失败隔离、汇总报告、不覆盖源文件）----
+CONVERSIONS = {
+    (".docx", ".txt"), (".docx", ".md"), (".docx", ".html"), (".docx", ".odt"),
+    (".docx", ".pdf"),
+    (".odt", ".txt"), (".odt", ".md"), (".odt", ".html"), (".odt", ".docx"),
+    (".odt", ".pdf"),
+    (".txt", ".docx"), (".md", ".docx"), (".txt", ".odt"), (".md", ".odt"),
+    (".txt", ".html"), (".md", ".html"), (".txt", ".pdf"), (".md", ".pdf"),
+    (".txt", ".pptx"), (".md", ".pptx"),
+    (".csv", ".xlsx"), (".csv", ".ods"), (".xlsx", ".csv"), (".xlsx", ".ods"),
+    (".ods", ".csv"), (".ods", ".xlsx"), (".ods", ".txt"),
+    (".pptx", ".txt"), (".pptx", ".md"), (".pdf", ".txt"),
+}
+_BATCH_SOURCE_EXTS = {".docx", ".odt", ".txt", ".md", ".csv", ".xlsx", ".ods",
+                      ".pptx", ".pdf"} | IMAGE_EXTS
+
+
+def convert_file(src, out=None) -> Path:
+    """单文件转换（v1.4 扩 ODF）：绝不覆盖源文件本身。"""
+    src = Path(src)
+    if not src.exists():
+        raise OfficeError(f"文件不存在：{src}")
+    if src.is_dir():
+        raise OfficeError(f"这是文件夹，请用批量转换：{src}")
+    ext = src.suffix.lower()
+    if ext in IMAGE_EXTS:
+        dst = Path(out) if out else src.with_suffix(".pdf")
+        if dst.resolve() == src.resolve():
+            raise OfficeError("输出不能覆盖源文件，请换一个输出路径")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        return images_to_pdf([src], dst)
+    if not out:
+        raise OfficeError("请指定输出文件（决定转成什么格式）")
+    dst = Path(out)
+    if dst.resolve() == src.resolve():
+        raise OfficeError("输出不能覆盖源文件，请换一个输出路径")
+    pair = (ext, dst.suffix.lower())
+    if pair not in CONVERSIONS:
+        raise OfficeError(f"暂不支持 {ext} → {dst.suffix}；支持的转换见 README")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    target = dst.suffix.lower()
+    if ext in (".docx", ".odt"):
+        md_text = (docx_to_text(src, markdown=True) if ext == ".docx"
+                   else odt_to_text(src, markdown=True))
+        plain = (docx_to_text(src) if ext == ".docx" else odt_to_text(src))
+        if target == ".html":
+            dst.write_text(md_to_html(md_text, title=src.stem), encoding="utf-8")
+        elif target == ".docx":
+            md_to_docx(md_text, dst, title=src.stem)
+        elif target == ".odt":
+            md_to_odt(md_text, dst, title=src.stem)
+        elif target == ".pdf":
+            text_to_pdf(plain, dst, title=src.stem)
+        else:
+            dst.write_text(md_text if target == ".md" else plain, encoding="utf-8")
+    elif target == ".pptx":
+        outline_to_pptx(read_text_file(src), dst)
+    elif target == ".docx":
+        text_to_docx(read_text_file(src), dst)
+    elif target == ".odt":
+        md_to_odt(read_text_file(src), dst, title=src.stem)
+    elif target == ".html":
+        dst.write_text(md_to_html(read_text_file(src), title=src.stem),
+                       encoding="utf-8")
+    elif target == ".pdf":
+        text_to_pdf(read_text_file(src), dst, title=src.stem)
+    elif pair in ((".csv", ".xlsx"), (".ods", ".xlsx")):
+        rows_to_xlsx(read_table(src), dst)
+    elif pair in ((".csv", ".ods"), (".xlsx", ".ods")):
+        rows_to_ods(read_table(src), dst)
+    elif pair in ((".xlsx", ".csv"), (".ods", ".csv")):
+        write_csv_rows(table_computed_rows(src), dst)  # 公式算成值再导出
+    elif pair == (".ods", ".txt"):
+        dst.write_text("\n".join(" | ".join(r) for r in table_computed_rows(src)) + "\n",
+                       encoding="utf-8")
+    elif ext == ".pptx":
+        outline = pptx_outline(src)
+        dst.write_text(outline_to_md(outline) if target == ".md"
+                       else "\n".join(" ".join(s["texts"]) for s in outline),
+                       encoding="utf-8")
+    elif pair == (".pdf", ".txt"):
+        dst.write_text(pdf_extract_text(src), encoding="utf-8")
+    recent_add(src)
+    return dst
+
+
+def batch_convert(inputs, target_ext: str, out_dir, recursive=False,
+                  report_path=None) -> list[dict]:
+    """批量转到同一目标格式：多文件或目录（可递归），失败隔离、逐条报告。
+
+    - 输出目录与源同处也不覆盖源文件：目标已存在自动加 (1)(2) 序号
+    - 目录模式保留相对子路径（防同名互撞），路径穿越被 _safe_join 拦下
+    - 符号链接文件/目录跳过并报告（防顺链接写到别处）
+    - report_path 给定时把汇总报告写成 md/json/txt
+    """
+    target_ext = target_ext.lower()
+    if not target_ext.startswith("."):
+        target_ext = "." + target_ext
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jobs: list[tuple[Path, Path]] = []  # (源, 相对输出路径)
+    results: list[dict] = []
+    for item in inputs:
+        item = Path(item)
+        if item.is_dir():
+            if item.is_symlink():
+                results.append({"src": str(item), "out": "", "ok": False,
+                                "status": "skipped",
+                                "error": "跳过符号链接目录（安全）"})
+                continue
+            found = sorted(item.rglob("*") if recursive else item.iterdir())
+            for f in found:
+                if f.is_dir():
+                    continue
+                if f.suffix.lower() not in _BATCH_SOURCE_EXTS:
+                    continue
+                rel = f.relative_to(item) if recursive else Path(f.name)
+                jobs.append((f, rel.with_suffix(target_ext)))
+        else:
+            jobs.append((item, Path(item.stem + target_ext)))
+    for src, rel_out in jobs:
+        if src.is_symlink():
+            results.append({"src": str(src), "out": "", "ok": False,
+                            "status": "skipped", "error": "跳过符号链接文件（安全）"})
+            continue
+        try:
+            dst = _unique(_safe_join(out_dir, rel_out))
+            if dst.resolve() == src.resolve():
+                dst = _unique(dst.with_name(dst.stem + "-转换" + dst.suffix))
+            convert_file(src, dst)
+            results.append({"src": str(src), "out": str(dst), "ok": True,
+                            "status": "ok", "error": ""})
+        except Exception as e:
+            results.append({"src": str(src), "out": "", "ok": False,
+                            "status": "error", "error": str(e)})
+    if report_path:
+        report_path = Path(report_path)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        fmt = report_path.suffix.lower().lstrip(".")
+        report_path.write_text(
+            batch_convert_report(results, fmt if fmt in ("md", "json", "txt") else "md"),
+            encoding="utf-8")
+    return results
+
+
+def batch_convert_report(results: list[dict], fmt="md") -> str:
+    ok = sum(1 for r in results if r["ok"])
+    skipped = sum(1 for r in results if r.get("status") == "skipped")
+    failed = len(results) - ok - skipped
+    if fmt == "json":
+        return json.dumps({"total": len(results), "ok": ok, "failed": failed,
+                           "skipped": skipped, "results": results},
+                          ensure_ascii=False, indent=1) + "\n"
+    lines = [f"{'# ' if fmt == 'md' else ''}批量转换汇总：共 {len(results)} 个，"
+             f"成功 {ok}、失败 {failed}、跳过 {skipped}", ""]
+    for r in results:
+        if r["ok"]:
+            lines.append(f"✅ {r['src']} → {r['out']}")
+        elif r.get("status") == "skipped":
+            lines.append(f"⏭ {r['src']}：{r['error']}")
+        else:
+            lines.append(f"❌ {r['src']}：{r['error']}")
+    return "\n".join(lines) + "\n"
