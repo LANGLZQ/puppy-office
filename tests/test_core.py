@@ -667,5 +667,399 @@ class TestPptxV13(unittest.TestCase):
                                      theme="不存在")
 
 
+class TestOdfV14(unittest.TestCase):
+    def test_odt_roundtrip_and_package(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "a.odt"
+            core.md_to_odt("# 周报\n正文 **重点** 与 [链接](https://example.com)\n"
+                           "- 要点一\n  - 子要点\n- [ ] 待办\n\n"
+                           "| 项目 | 进度 |\n| --- | --- |\n| 甲 | 80% |\n", out,
+                           title="周报")
+            with zipfile.ZipFile(out) as zf:
+                first = zf.infolist()[0]
+                self.assertEqual(first.filename, "mimetype")
+                self.assertEqual(first.compress_type, zipfile.ZIP_STORED)
+                self.assertIn("META-INF/manifest.xml", zf.namelist())
+            md = core.odt_to_text(out, markdown=True)
+            self.assertIn("# 周报", md)
+            self.assertIn("- 要点一", md)
+            self.assertIn("  - 子要点", md)
+            self.assertIn("| 甲 | 80% |", md)
+            info = core.odf_info(out)
+            self.assertEqual(info["title"], "周报")
+            self.assertEqual(info["page_setup"]["width_mm"], 210.0)
+            # docx <-> odt 往返
+            docx = Path(d) / "a.docx"
+            core.md_to_docx("# 标题\n正文一段\n", docx)
+            odt2 = core.convert_file(docx, Path(d) / "b.odt")
+            self.assertIn("正文一段", core.odt_to_text(odt2))
+            back = core.convert_file(out, Path(d) / "back.docx")
+            self.assertIn("周报", core.docx_to_text(back))
+
+    def test_ods_roundtrip_formula_and_repeats(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as d:
+            rows = [["名字", "分数"], ["小明", "90"], ["小红", "80"],
+                    ["总分", "=SUM(B2:B3)"], ["及格", "=IF(B2>=60,\"是\",\"否\")"]]
+            out = Path(d) / "a.ods"
+            core.rows_to_ods(rows, out)
+            self.assertEqual(core.ods_to_rows(out, formulas=True)[3][1], "=SUM(B2:B3)")
+            computed = core.ods_computed_rows(out)
+            self.assertEqual(computed[3][1], "170")
+            self.assertEqual(computed[4][1], "是")
+            # csv/xlsx/ods 互转
+            csv_path = core.convert_file(out, Path(d) / "a.csv")
+            self.assertIn("170", core.read_text_file(csv_path))
+            xlsx = core.convert_file(out, Path(d) / "a.xlsx")
+            self.assertEqual(core.xlsx_computed_rows(xlsx)[3][1], "170")
+            ods2 = core.convert_file(xlsx, Path(d) / "b.ods")
+            self.assertEqual(core.ods_computed_rows(ods2)[3][1], "170")
+            # 手工造重复行/列 + 尾部百万空行（LibreOffice 写法）
+            content = (
+                '<?xml version="1.0"?>'
+                '<office:document-content '
+                'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+                'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">'
+                '<office:body><office:spreadsheet><table:table table:name="S">'
+                '<table:table-row>'
+                '<table:table-cell office:value-type="string"><text:p>甲</text:p></table:table-cell>'
+                '<table:table-cell table:number-columns-repeated="2"/>'
+                '<table:table-cell office:value-type="float" office:value="5"><text:p>5</text:p></table:table-cell>'
+                '<table:table-cell table:number-columns-repeated="16380"/>'
+                '</table:table-row>'
+                '<table:table-row table:number-rows-repeated="2">'
+                '<table:table-cell office:value-type="string"><text:p>重复行</text:p></table:table-cell>'
+                '</table:table-row>'
+                '<table:table-row table:number-rows-repeated="1048576">'
+                '<table:table-cell table:number-columns-repeated="16384"/>'
+                '</table:table-row>'
+                '</table:table></office:spreadsheet></office:body>'
+                '</office:document-content>')
+            manual = Path(d) / "manual.ods"
+            with zipfile.ZipFile(manual, "w") as zf:
+                zf.writestr(zipfile.ZipInfo("mimetype"),
+                            "application/vnd.oasis.opendocument.spreadsheet",
+                            compress_type=zipfile.ZIP_STORED)
+                zf.writestr("content.xml", content)
+            got = core.ods_to_rows(manual)
+            self.assertEqual(got[0], ["甲", "", "", "5"])
+            self.assertEqual(got[1:], [["重复行"], ["重复行"]])
+
+
+class TestCompareReviewV14(unittest.TestCase):
+    def test_compare_paragraphs_and_documents(self):
+        r = core.compare_paragraphs(
+            ["标题", "第一段内容", "要删的段", "结尾"],
+            ["标题", "第一段改了内容", "结尾", "新增段"])
+        s = r["summary"]
+        self.assertEqual(s["unchanged"], 2)
+        self.assertEqual(s["modified"], 1)
+        self.assertEqual(s["deleted"], 1)
+        self.assertEqual(s["added"], 1)
+        mod = [c for c in r["changes"] if c["type"] == "modified"][0]
+        self.assertTrue(mod["word_diff"])
+        self.assertIn("修改", core.format_compare(r))
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "old.docx"
+            new = Path(d) / "new.odt"
+            core.md_to_docx("第一段\n\n第二段\n", old)
+            core.md_to_odt("第一段\n\n第二段改了\n\n第三段\n", new)
+            r2 = core.compare_documents(old, new)
+            self.assertEqual(r2["summary"]["added"], 1)
+            self.assertEqual(r2["summary"]["modified"], 1)
+
+    def _make_review_docx(self, path):
+        import zipfile
+        w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        document = (
+            f'<?xml version="1.0"?><w:document xmlns:w="{w}"><w:body><w:p>'
+            '<w:commentRangeStart w:id="0"/>'
+            '<w:r><w:t>被批注的文字</w:t></w:r>'
+            '<w:commentRangeEnd w:id="0"/>'
+            '<w:r><w:commentReference w:id="0"/></w:r>'
+            '<w:ins w:id="1" w:author="小明" w:date="2026-12-22T10:00:00Z">'
+            '<w:r><w:t>新增句</w:t></w:r></w:ins>'
+            '<w:del w:id="2" w:author="小红" w:date="2026-12-22T11:00:00Z">'
+            '<w:r><w:delText>删掉句</w:delText></w:r></w:del>'
+            '</w:p></w:body></w:document>')
+        comments = (
+            f'<?xml version="1.0"?><w:comments xmlns:w="{w}">'
+            '<w:comment w:id="0" w:author="小明" w:date="2026-12-22T09:00:00Z">'
+            '<w:p><w:r><w:t>这里要改</w:t></w:r></w:p></w:comment></w:comments>')
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("word/document.xml", document)
+            zf.writestr("word/comments.xml", comments)
+
+    def test_review_docx_and_odt(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as d:
+            docx = Path(d) / "r.docx"
+            self._make_review_docx(docx)
+            review = core.document_review(docx)
+            self.assertEqual(review["summary"]["comments"], 1)
+            self.assertEqual(review["summary"]["revisions"], 2)
+            self.assertEqual(review["comments"][0]["anchored_text"], "被批注的文字")
+            self.assertEqual(review["comments"][0]["author"], "小明")
+            types = {r["type"] for r in review["revisions"]}
+            self.assertEqual(types, {"insertion", "deletion"})
+            self.assertIn("这里要改", core.format_review(review))
+            # odt 批注 + 修订
+            content = (
+                '<?xml version="1.0"?>'
+                '<office:document-content '
+                'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+                'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                '<office:body><office:text>'
+                '<text:tracked-changes><text:changed-region text:id="ct1">'
+                '<text:deletion><office:change-info><dc:creator>小红</dc:creator>'
+                '<dc:date>2026-12-22T11:00:00</dc:date></office:change-info>'
+                '<text:p>旧句</text:p></text:deletion>'
+                '</text:changed-region></text:tracked-changes>'
+                '<text:p>正文<office:annotation><dc:creator>小明</dc:creator>'
+                '<dc:date>2026-12-22T10:00:00</dc:date>'
+                '<text:p>批注内容</text:p></office:annotation></text:p>'
+                '</office:text></office:body></office:document-content>')
+            odt = Path(d) / "r.odt"
+            with zipfile.ZipFile(odt, "w") as zf:
+                zf.writestr(zipfile.ZipInfo("mimetype"),
+                            "application/vnd.oasis.opendocument.text",
+                            compress_type=zipfile.ZIP_STORED)
+                zf.writestr("content.xml", content)
+            review2 = core.document_review(odt)
+            self.assertEqual(review2["summary"]["comments"], 1)
+            self.assertEqual(review2["summary"]["revisions"], 1)
+            self.assertEqual(review2["revisions"][0]["text"], "旧句")
+            self.assertNotIn("批注内容", core.odt_to_text(odt))  # 不混入正文
+            # 纯文本诚实说明
+            txt = Path(d) / "a.txt"
+            txt.write_text("你好", encoding="utf-8")
+            self.assertTrue(core.document_review(txt)["notes"])
+
+
+class TestBatchPageSecurityV14(unittest.TestCase):
+    def test_batch_directory_report_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "src"
+            (src / "sub").mkdir(parents=True)
+            (src / "a.md").write_text("# 甲\n正文\n", encoding="utf-8")
+            (src / "sub" / "b.md").write_text("# 乙\n正文\n", encoding="utf-8")
+            (src / "bad.docx").write_bytes(b"not zip")
+            (src / "ignore.bin").write_bytes(b"x")
+            out = Path(d) / "out"
+            report = out / "报告.md"
+            results = core.batch_convert([src], ".odt", out, recursive=True,
+                                         report_path=report)
+            ok = [r for r in results if r["ok"]]
+            failed = [r for r in results if not r["ok"]]
+            self.assertEqual(len(ok), 2)       # bad.docx 失败隔离
+            self.assertEqual(len(failed), 1)
+            self.assertTrue((out / "sub" / "b.odt").exists())  # 保留子路径
+            self.assertIn("成功 2", report.read_text(encoding="utf-8"))
+            # 再跑一遍不覆盖已有输出、更不覆盖源文件
+            results2 = core.batch_convert([src / "a.md"], ".odt", out)
+            self.assertTrue(results2[0]["out"].endswith("a(1).odt"))
+            self.assertEqual((src / "a.md").read_text(encoding="utf-8"), "# 甲\n正文\n")
+            with self.assertRaises(core.OfficeError):
+                core.convert_file(src / "a.md", src / "a.md")
+
+    def test_page_setup_and_preview(self):
+        setup = core.normalize_page_setup("a4", "横向", 15)
+        self.assertEqual(setup["orientation"], "landscape")
+        self.assertEqual(setup["width_mm"], 297.0)
+        with self.assertRaises(core.OfficeError):
+            core.normalize_page_setup("A4", "portrait", 200)
+        with self.assertRaises(core.OfficeError):
+            core.normalize_page_setup("不存在的纸")
+        data = core.print_preview_data(text="你好世界\n" * 200)
+        self.assertGreaterEqual(data["pages_est"], 2)
+        self.assertGreater(data["lines_per_page"], 10)
+        narrow = core.print_preview_data(text="字" * 500, margins_mm=5)
+        self.assertTrue(narrow["warnings"])
+        with tempfile.TemporaryDirectory() as d:
+            odt = Path(d) / "a.odt"
+            core.md_to_odt("正文\n", odt,
+                           page_setup={"paper": "A5", "orientation": "landscape",
+                                       "margins_mm": 10})
+            doc_setup = core.page_setup_from_document(odt)
+            self.assertEqual(doc_setup["orientation"], "landscape")
+            self.assertEqual(doc_setup["margins_mm"]["top"], 10.0)
+
+    def test_security_xxe_zipslip_macro(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as d:
+            # XXE/实体扩张：DOCTYPE 直接拒绝
+            evil = Path(d) / "evil.odt"
+            with zipfile.ZipFile(evil, "w") as zf:
+                zf.writestr("content.xml",
+                            '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "boom">]>'
+                            '<office:document-content/>')
+            with self.assertRaises(core.OfficeError):
+                core.odt_to_text(evil)
+            # zip-slip 条目名拒绝
+            slip = Path(d) / "slip.docx"
+            with zipfile.ZipFile(slip, "w") as zf:
+                zf.writestr("../evil.txt", "x")
+                zf.writestr("word/document.xml", "<x/>")
+            with self.assertRaises(core.OfficeError):
+                core.docx_to_text(slip)
+            with self.assertRaises(core.OfficeError):
+                core._safe_join(Path(d) / "out", "..", "evil.txt")
+            # 宏只检测不执行
+            macro = Path(d) / "m.xlsm"
+            with zipfile.ZipFile(macro, "w") as zf:
+                zf.writestr("xl/vbaProject.bin", b"fake")
+            scan = core.macro_scan(macro)
+            self.assertTrue(scan["has_macros"])
+            self.assertFalse(scan["executed"])
+            self.assertIn("不执行宏", scan["policy"])
+
+    def test_cli_new_commands(self):
+        from officecore import cli
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "old.txt"
+            new = Path(d) / "new.txt"
+            old.write_text("第一段\n\n第二段\n", encoding="utf-8")
+            new.write_text("第一段\n\n第二段改\n", encoding="utf-8")
+            out = Path(d) / "cmp.md"
+            self.assertEqual(cli.main(["compare", str(old), str(new),
+                                       "-o", str(out)]), 0)
+            self.assertIn("修改", out.read_text(encoding="utf-8"))
+            self.assertEqual(cli.main(["review", str(old)]), 0)
+            self.assertEqual(cli.main(["page-setup", str(new),
+                                       "--paper", "A5"]), 0)
+            self.assertEqual(cli.main(["macro-scan", str(old)]), 0)
+            odt = Path(d) / "a.odt"
+            self.assertEqual(cli.main(["convert", str(new), "-o", str(odt)]), 0)
+            self.assertEqual(cli.main(["odf-info", str(odt)]), 0)
+            batch_out = Path(d) / "batch"
+            self.assertEqual(cli.main(["batch", d, "--to", ".odt",
+                                       "-o", str(batch_out)]), 0)
+            self.assertTrue((batch_out / "old.odt").exists())
+
+
+class TestV15PagesRegex(unittest.TestCase):
+    def test_parse_pages_odd_even_expr(self):
+        self.assertEqual(core.parse_pages("odd", 6), [0, 2, 4])
+        self.assertEqual(core.parse_pages("even", 6), [1, 3, 5])
+        self.assertEqual(core.parse_pages("奇数页", 5), [0, 2, 4])
+        self.assertEqual(core.parse_pages("偶数页", 5), [1, 3])
+        self.assertEqual(core.parse_pages("2n-1", 6), [0, 2, 4])
+        self.assertEqual(core.parse_pages("2n", 6), [1, 3, 5])
+        self.assertEqual(core.parse_pages("odd,2", 6), [0, 2, 4, 1])  # 混写去重保序
+        self.assertEqual(core.parse_pages("1,3,5-7", 10), [0, 2, 4, 5, 6])  # 原行为不变
+        with self.assertRaises(core.OfficeError):
+            core.parse_pages("0n", 6)
+
+    def test_regex_functions(self):
+        ev = lambda f: core.evaluate_formula(  # noqa: E731
+            f, [["x"], ["abc123def456"], ["a\nb"]])
+        self.assertIs(ev(r'=REGEXTEST(A2,"\d+")'), True)
+        self.assertIs(ev(r'=REGEXTEST(A2,"^\d+$")'), False)
+        self.assertIs(ev(r'=REGEXTEST("Hello","hello","i")'), True)
+        self.assertIs(ev(r'=REGEXTEST(A3,"a.b","s")'), True)
+        self.assertIs(ev(r'=REGEXTEST(A3,"^b","m")'), True)
+        self.assertEqual(ev(r'=REGEXEXTRACT(A2,"\d+")'), "123")
+        self.assertEqual(ev(r'=REGEXEXTRACT(A2,"([a-z]+)(\d+)",2)'), "123")
+        self.assertEqual(ev(r'=REGEXEXTRACT(A2,"zzz")'), "#N/A")
+        self.assertEqual(ev(r'=REGEXEXTRACT(A2,"(\d+)",5)'), "#VALUE!")  # 组号越界
+        self.assertEqual(ev(r'=REGEXREPLACE(A2,"\d+","#")'), "abc#def#")
+        self.assertEqual(ev(r'=REGEXREPLACE(A2,"\d+","#",0)'), "abc#def#")
+        self.assertEqual(ev(r'=REGEXREPLACE(A2,"\d+","#",2)'), "abc123def#")
+        self.assertEqual(ev(r'=REGEXREPLACE(A2,"\d+","#",9)'), "abc123def456")  # 无第9个不变
+        self.assertEqual(ev(r'=REGEXREPLACE("2026-12-22","(\d+)-(\d+)-(\d+)","$3/$2/$1")'),
+                         "22/12/2026")
+        # 非法正则 / 未知 flag / 超长 pattern / 负 occurrence：错误值不崩
+        self.assertEqual(ev(r'=REGEXTEST(A2,"([")'), "#VALUE!")
+        self.assertEqual(ev(r'=REGEXTEST(A2,"a","x")'), "#VALUE!")
+        self.assertEqual(ev('=REGEXTEST(A2,"' + "a" * 501 + '")'), "#VALUE!")
+        self.assertEqual(ev(r'=REGEXREPLACE(A2,"\d","#",-1)'), "#VALUE!")
+        self.assertIn("REGEXTEST", core.SUPPORTED_FUNCTIONS)
+
+
+def _multi_text_pdf(path, texts):
+    """造多页 PDF：texts 每项一页文字，空字符串=空白页（标准库拼装）。"""
+    n = len(texts)
+    font_id = 3 + 2 * n
+    kids = " ".join(f"{3 + 2 * i} 0 R" for i in range(n))
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            f"<< /Type /Pages /Kids [{kids}] /Count {n} >>".encode()]
+    for i, text in enumerate(texts):
+        content = (f"BT /F1 14 Tf 1 0 0 1 72 720 Tm ({text}) Tj ET".encode()
+                   if text else b"")
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                    f"/Contents {4 + 2 * i} 0 R /Resources << /Font << /F1 {font_id} 0 R >> >> >>".encode())
+        objs.append(b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n"
+                    + content + b"\nendstream")
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    Path(path).write_bytes(core._assemble_pdf(objs))
+    return Path(path)
+
+
+@unittest.skipUnless(HAS_PYPDF, "需要 pypdf")
+class TestV15PdfCropBlank(unittest.TestCase):
+    def test_pdf_crop(self):
+        import pypdf
+        with tempfile.TemporaryDirectory() as d:
+            src = _multi_text_pdf(Path(d) / "a.pdf", ["Page one text here", "Page two text here"])
+            before = src.read_bytes()
+            out = core.pdf_crop(src, margins_mm=10)
+            self.assertNotEqual(out, src)
+            self.assertEqual(src.read_bytes(), before)  # 不覆盖源文件
+            page = pypdf.PdfReader(str(out)).pages[0]
+            self.assertAlmostEqual(float(page.cropbox.width), 595 - 2 * 10 * 72 / 25.4, places=1)
+            self.assertAlmostEqual(float(page.cropbox.height), 842 - 2 * 10 * 72 / 25.4, places=1)
+            # 单边覆盖 + 只裁奇数页
+            out2 = core.pdf_crop(src, out=Path(d) / "b.pdf", margins_mm=0,
+                                 left=25.4, pages_spec="odd")
+            pages = pypdf.PdfReader(str(out2)).pages
+            self.assertAlmostEqual(float(pages[0].cropbox.width), 595 - 72, places=1)
+            self.assertAlmostEqual(float(pages[1].cropbox.width), 595, places=1)
+            with self.assertRaises(core.OfficeError):  # 负数
+                core.pdf_crop(src, margins_mm=-1)
+            with self.assertRaises(core.OfficeError):  # 裁没整页
+                core.pdf_crop(src, margins_mm=200)
+            with self.assertRaises(core.OfficeError):  # 不覆盖源文件
+                core.pdf_crop(src, out=src)
+
+    def test_pdf_remove_blank_pages(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = _multi_text_pdf(Path(d) / "a.pdf",
+                                  ["Page one has plenty of text", "", "ab",
+                                   "Page four also has plenty of text"])
+            removed_out = Path(d) / "removed.pdf"
+            r = core.pdf_remove_blank_pages(src, removed_out=removed_out)
+            self.assertEqual(r["kept"], [1, 4])
+            self.assertEqual(r["removed"], [2, 3])
+            self.assertEqual(core.pdf_info(r["out"])["pages"], 2)
+            self.assertEqual(core.pdf_info(removed_out)["pages"], 2)  # 被删页另存核对
+            self.assertEqual(core.pdf_info(src)["pages"], 4)  # 源文件不动
+            # 阈值调到 0：只有真空白页被删，"ab" 页保留
+            r0 = core.pdf_remove_blank_pages(src, out=Path(d) / "c.pdf", threshold_chars=0)
+            self.assertEqual(r0["removed"], [2])
+            # 全空白：报错且不生成空 PDF
+            blank = _multi_text_pdf(Path(d) / "blank.pdf", ["", ""])
+            out_blank = Path(d) / "blank-out.pdf"
+            with self.assertRaises(core.OfficeError):
+                core.pdf_remove_blank_pages(blank, out=out_blank)
+            self.assertFalse(out_blank.exists())
+            with self.assertRaises(core.OfficeError):  # 不覆盖源文件
+                core.pdf_remove_blank_pages(src, out=src)
+
+    def test_cli_crop_remove_blank(self):
+        from officecore import cli
+        with tempfile.TemporaryDirectory() as d:
+            src = _multi_text_pdf(Path(d) / "a.pdf", ["Plenty of text on page one", ""])
+            self.assertEqual(cli.main(["pdf-crop", str(src), "--margin", "5",
+                                       "-o", str(Path(d) / "crop.pdf")]), 0)
+            self.assertEqual(cli.main(["pdf-remove-blank", str(src),
+                                       "--removed-out", str(Path(d) / "rm.pdf"),
+                                       "-o", str(Path(d) / "nb.pdf")]), 0)
+            self.assertEqual(core.pdf_info(Path(d) / "nb.pdf")["pages"], 1)
+            self.assertEqual(core.pdf_info(Path(d) / "rm.pdf")["pages"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
