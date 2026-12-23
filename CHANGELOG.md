@@ -1,5 +1,53 @@
 # 更新日志
 
+## v1.5.0（2026-12-22 晚）
+本轮调研见 RESEARCH.md「v1.5 轮」：ONLYOFFICE 9.3 正则函数/Solver/多页视图、
+Stirling-PDF Crop/Remove Blank pages/页码表达式 2n-1、LibreOffice 26.2
+拼写 Correct All/ODF 加密实验/性能、WPS/Word 不学广告会员。学优点落地：
+- 表格正则公式三件套：REGEXTEST(文本,模式[,flags i/m/s])、
+  REGEXEXTRACT(文本,模式[,捕获组]) 无匹配 #N/A、
+  REGEXREPLACE(文本,模式,替换[,第几个]) 0 全替/n 第 n 个、替换串支持 $1/$&；
+  pattern 超 500 字/非法正则/未知 flag 返回 #VALUE! 不崩
+- PDF 裁剪 pdf-crop：四边 mm（可单边/只裁指定页），只改 cropbox 另存新文件，
+  负边距/裁没整页报错
+- PDF 去空白页 pdf-remove-blank：字数阈值（默认 5）+图片/批注判定，
+  被删页可 --removed-out 另存核对，全空白报错不生成空 PDF；
+  扫描件无文字层会被误判的风险在 README/CLI 明说
+- 页码表达式：parse_pages 支持 odd/even/奇数页/偶数页/2n-1/2n，可混写，
+  原 1,3,5-8 行为不变
+- GUI：PDF 页加「裁剪 PDF 四边」「去空白页」按钮（去空白弹窗明说扫描件风险）
+- 测试 41->46（新增正则/页码表达式/裁剪/去空白/CLI 5 个；带 pypdf 时
+  40 过 6 跳，无 pypdf 时 34 过 12 跳）；自我使用见交付报告。
+  短板：Solver/多页视图/拼写检查没做，裁剪无拖拽预览/自动去白边，
+  去空白是文字层判定非像素检测
+
+## v1.4.0（2026-12-22）
+动手前先宽搜索（见 RESEARCH.md「v1.4 轮」）：LibreOffice/Collabora ODF 原生与
+比较/修订、ONLYOFFICE 比较合并、WPS/Word 审阅窗格与页面设置、Pandoc 结构转换
+与 --track-changes、odfpy 的重复行列/公式缓存坑、宏安全与 XXE/zip-slip 防护。
+学优点落地（无广告无会员；宏诚实不做，只检测不执行）：
+- ODF 真读写：odt 解析/导出（标题/列表/表格/行内格式/页面设置，mimetype 首条
+  不压缩）、ods 解析/导出（重复行列展开、OpenFormula 公式+缓存值、类型真存）；
+  docx↔odt、csv↔xlsx↔ods 互转，模板/邮件合并可出 odt，表格命令可开/存 ods
+- 批量转换增强：多文件或目录、可递归保留子路径、失败隔离、汇总报告
+  （md/json/txt）、输出重名加序号、绝不覆盖源文件、跳过符号链接
+- 文档比较：段落级增/删/改（相似度+词级差异），跨格式，md/txt/json 报告
+- 修订/批注清单：docx 修订+批注（含锚定原文）、odt/ods tracked-changes、
+  xlsx/pptx/pdf 批注，按作者/类型汇总；只提取不接受/拒绝（如实）
+- 页面设置/打印预览数据：纸张/方向/边距/字号/行距、每行字数/每页行数/估算
+  页数、读文件已存设置；估算非渲染（如实）
+- 安全：XML 拒绝 DOCTYPE/ENTITY（XXE/实体扩张）、zip-slip/zip 炸弹校验、
+  输出路径防穿越；macro-scan 只检测宏部件不执行并说明替代
+- GUI：文档页审阅分组（比较/修订批注/页面设置/宏检测）+导出 ODT、表格开/存
+  ods、批量选文件夹递归+报告；深浅主题一致
+- 测试 33->41（新增 ODF 往返/比较/审阅/批量目录/页面设置/安全/CLI 8 个；
+  本机缺 pypdf/pptx/PyMuPDF 时 32 过 9 跳）；自我使用：临时文件走完
+  odt/ods/docx/xlsx/csv 往返、目录批量+报告、比较、审阅、页面设置、宏检测，
+  LibreOffice 真打开 odt/ods 转 PDF/docx/xlsx 并回读（公式 170 正确，
+  修了 of: 命名空间未声明导致 LibreOffice 公式变 #VALUE! 的细节），
+  GUI Xvfb 离屏构造验证新按钮。短板：ODF 单表/复杂样式图片图表不保留、
+  比较只到段落级、打印页数为估算、宏不执行
+
 ## v1.3.0（2026-12-22）
 动手前先宽搜索（见 RESEARCH.md「v1.3 轮」）：WPS 模板/邮件合并/富文本、
 LibreOffice 25.2/25.8 重复记录与隐私、ONLYOFFICE PDF 表单制作填写分离、
