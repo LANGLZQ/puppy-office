@@ -531,7 +531,7 @@ class TestOcrV13(unittest.TestCase):
                 core.image_ocr("whatever.png")
             self.assertIn("Tesseract", str(ctx.exception))
 
-    @unittest.skipUnless(HAS_FITZ and HAS_PYPDF, "需要 PyMuPDF+pypdf")
+    @unittest.skipUnless(HAS_FITZ and HAS_PYPDF and __import__("os").name!="nt", "需要 PyMuPDF+pypdf，假引擎脚本仅POSIX")
     def test_pdf_ocr_pipeline_with_stub_engine(self):
         # 用假 tesseract 验证管线（渲染->识别->加文字层->合并），
         # 不冒充真实识别率；真引擎缺失时 ocr_status 会如实报告
